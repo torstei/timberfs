@@ -395,13 +395,13 @@ pub fn load(path: &Path) -> anyhow::Result<Grain> {
 
 /// Build (or rebuild) the .grain for a backing pair by streaming the trunk.
 pub fn cmd_reindex(file: &Path) -> anyhow::Result<()> {
-    if crate::query::is_bundle(file) {
+    if crate::paths::is_bundle(file) {
         bail!(
             "{} is a .timber bundle (read-only); reindex the log before exporting it",
             file.display()
         );
     }
-    let (dir, name) = crate::query::resolve_backing(file)?;
+    let (dir, name) = crate::paths::resolve_backing(file)?;
     let rings_p = format::rings_path(&dir, &name);
     if !rings_p.exists() {
         bail!("no index file {}", rings_p.display());

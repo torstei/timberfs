@@ -35,7 +35,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
 use crate::format;
-use crate::query::{ensure_dest_is_not_plain_file, resolve_backing};
+use crate::paths::{ensure_dest_is_not_plain_file, resolve_backing};
 use crate::store;
 
 pub fn load(dir: &Path, name: &str) -> Option<Map<String, Value>> {
@@ -163,10 +163,10 @@ pub fn retention_from_map(map: &Map<String, Value>) -> anyhow::Result<Retention>
     };
     let retention = Retention {
         max_age_ms: get("retain")?
-            .map(crate::append::parse_duration_ms)
+            .map(crate::units::parse_duration_ms)
             .transpose()?,
         max_comp_bytes: get("retain_size")?
-            .map(crate::append::parse_size_bytes)
+            .map(crate::units::parse_size_bytes)
             .transpose()?,
         unconsumed,
     };
@@ -664,11 +664,11 @@ pub fn cmd_create(
         map.insert("wal".to_string(), Value::Bool(true));
     }
     if let Some(r) = retain {
-        crate::append::parse_duration_ms(r)?;
+        crate::units::parse_duration_ms(r)?;
         map.insert("retain".to_string(), Value::String(r.to_string()));
     }
     if let Some(r) = retain_size {
-        crate::append::parse_size_bytes(r)?;
+        crate::units::parse_size_bytes(r)?;
         map.insert("retain_size".to_string(), Value::String(r.to_string()));
     }
     if retain_unconsumed {
@@ -835,10 +835,10 @@ pub(crate) fn setting(k: &str, v: &str) -> anyhow::Result<Value> {
     }
     match k {
         "retain" => {
-            crate::append::parse_duration_ms(v)?;
+            crate::units::parse_duration_ms(v)?;
         }
         "retain_size" => {
-            crate::append::parse_size_bytes(v)?;
+            crate::units::parse_size_bytes(v)?;
         }
         _ if BOOLEAN_KEYS.contains(&k) => return declared_value(k, v),
         "timestamp_regex" => {
@@ -885,7 +885,7 @@ pub fn declare(
     sets: &[String],
     unsets: &[String],
 ) -> anyhow::Result<Map<String, Value>> {
-    if crate::query::is_bundle(store) {
+    if crate::paths::is_bundle(store) {
         bail!(
             "{} is a .timber transfer bundle — bundles are read-only",
             store.display()

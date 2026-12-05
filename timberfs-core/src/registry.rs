@@ -365,7 +365,8 @@ impl Declaration {
         })
     }
 
-    pub(crate) fn to_map(&self) -> Map<String, Value> {
+    #[doc(hidden)]
+    pub fn to_map(&self) -> Map<String, Value> {
         let mut map = Map::new();
         map.insert("name".into(), Value::String(self.name.clone()));
         map.insert("select".into(), Value::String(self.select.clone()));
@@ -714,7 +715,8 @@ pub fn subject_of(dir: &Path, name: &str) -> Map<String, Value> {
 /// writer holding many stores reads it once rather than once per store.
 #[derive(Default)]
 pub struct TickInterest {
-    pub(crate) index: Option<InterestIndex>,
+    #[doc(hidden)]
+    pub index: Option<InterestIndex>,
 }
 
 impl TickInterest {

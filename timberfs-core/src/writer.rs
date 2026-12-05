@@ -8,7 +8,7 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use timberfs::writer::{Declarations, Options, Writer};
+//! use timberfs_core::writer::{Declarations, Options, Writer};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let mut w = Writer::open(
@@ -201,7 +201,8 @@ impl std::error::Error for OpenError {}
 /// Why a store's writer lock could not be had. Names the holder if it
 /// recorded itself, and says how long was waited, so a handoff that is
 /// stuck reads differently from two writers started by mistake.
-pub(crate) fn busy_message(name: &str, holder: Option<&str>, waited: Duration) -> String {
+#[doc(hidden)]
+pub fn busy_message(name: &str, holder: Option<&str>, waited: Duration) -> String {
     let waited = match waited.as_secs_f64() {
         s if s <= 0.0 => String::new(),
         s => format!(" — still held after waiting {s}s"),
@@ -366,7 +367,7 @@ impl Writer {
         declare: &Declarations,
     ) -> Result<Writer, Reason> {
         let declared = declare.to_map().map_err(Reason::Invalid)?;
-        if crate::query::is_bundle(path) {
+        if crate::paths::is_bundle(path) {
             return Err(Reason::Invalid(anyhow::anyhow!(
                 "{} is a .timber transfer bundle — bundles are read-only \
                  (query/index/export work directly on them); import it into a \
@@ -374,8 +375,8 @@ impl Writer {
                 path.display()
             )));
         }
-        crate::query::ensure_dest_is_not_plain_file(path, "append").map_err(Reason::Invalid)?;
-        let (dir, name) = crate::query::resolve_backing(path).map_err(Reason::Invalid)?;
+        crate::paths::ensure_dest_is_not_plain_file(path, "append").map_err(Reason::Invalid)?;
+        let (dir, name) = crate::paths::resolve_backing(path).map_err(Reason::Invalid)?;
         fs::create_dir_all(&dir).map_err(|e| {
             Reason::Io(io::Error::new(
                 e.kind(),

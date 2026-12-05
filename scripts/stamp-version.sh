@@ -61,14 +61,16 @@ for v in "$ver" "$sh_ver"; do
     }
 done
 
-sed -i "0,/^version = \".*\"$/s//version = \"$ver\"/" Cargo.toml
-# The lock's entry for this package too. Cargo would rewrite that line
+sed -i "0,/^version = \".*\"$/s//version = \"$ver\"/" Cargo.toml timberfs-core/Cargo.toml
+# timberfs takes exactly the core it was built with.
+sed -i "/^timberfs-core = /s/version = \"=[^\"]*\"/version = \"=$ver\"/" Cargo.toml
+# The lock's entries for these packages too. Cargo would rewrite that line
 # itself on the next command — it is a record of Cargo.toml, not a
 # constraint — but doing it here keeps the script offline and leaves no
 # surprise diff. The 252 dependency pins, which are the reason the lock
 # is committed at all, are untouched.
 awk -v v="$ver" '
-    /^name = "timberfs"$/ { seen = 1 }
+    /^name = "timberfs(-core)?"$/ { seen = 1 }
     seen && /^version = / { print "version = \"" v "\""; seen = 0; next }
     { print }
 ' Cargo.lock > Cargo.lock.stamped && mv Cargo.lock.stamped Cargo.lock

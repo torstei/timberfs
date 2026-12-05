@@ -11,14 +11,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "==> cargo fmt -- --check"
-cargo fmt -- --check
-echo "==> cargo clippy --all-targets -- -D warnings"
-cargo clippy --all-targets -- -D warnings
-echo "==> cargo test"
+echo "==> cargo fmt --all -- --check"
+cargo fmt --all -- --check
+echo "==> cargo clippy --workspace --all-targets -- -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings
+echo "==> cargo test --workspace"
 # Doctests gate too: shell examples in doc comments are ```text-fenced
 # (rustdoc skips them); any Rust example in docs must compile.
-cargo test
+cargo test --workspace
 echo "==> cargo build --release"
 cargo build --release
 # timbersh's own tests. Seconds, and they need no VM and no timberfs —

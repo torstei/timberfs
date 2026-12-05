@@ -1,0 +1,16 @@
+[package]
+name = "timberfs-core"
+# A placeholder, as in the root manifest.
+version = "0.0.0"
+edition = "2021"
+description = "The timberfs log store format and writer, without the filesystem, intakes or CLI"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/torstei/timberfs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+libc = "0.2"
+regex = "1"
+serde_json = "1"
+zstd = "0.13"
