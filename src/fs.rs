@@ -638,6 +638,9 @@ impl Filesystem for TimberFs {
                 .as_deref()
                 .is_some_and(|t| !store.files.contains_key(t));
             let res = store.rotate_head(&fname, req.target.as_deref(), req.cutoff_ms);
+            if let Err(e) = &res {
+                crate::store::exit_if_broken(e);
+            }
             if matches!(&res, Ok(stats) if stats.chunks_moved == 0) {
                 if req.fail_on_empty {
                     // The caller wants a gap to be loud. Nothing has
@@ -927,6 +930,9 @@ pub fn mount(
                         policy.max_comp_bytes,
                         held.floor,
                     );
+                    if let Err(e) = &res {
+                        crate::store::exit_if_broken(e);
+                    }
                     match res {
                         Ok(Some(stats)) => {
                             eprintln!(

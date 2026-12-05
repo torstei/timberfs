@@ -387,6 +387,7 @@ where
                     );
                     match res {
                         Err(e) => {
+                            store::exit_if_broken(&e);
                             eprintln!("timberfs: {name}: background retention failed: {e}")
                         }
                         Ok(Some(stats)) => {

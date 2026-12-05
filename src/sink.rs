@@ -239,6 +239,7 @@ pub fn cmd_records_sink(
                         held.floor,
                     ) {
                         Err(e) => {
+                            crate::store::exit_if_broken(&e);
                             eprintln!("timberfs: {name}: background retention failed: {e}")
                         }
                         Ok(Some(stats)) => {
