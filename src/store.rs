@@ -220,6 +220,10 @@ fn migrate_rings(dir: &Path, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+///
+/// The caller holds the file's writer lock, or is a mount holding the
+/// directory: a live writer's head cut has a marker too. A reader uses
+/// [`reconcile_trim_if_idle`].
 pub fn reconcile_trim(dir: &Path, name: &str) -> io::Result<()> {
     let trim_p = format::trim_path(dir, name);
     let text = match fs::read_to_string(&trim_p) {
@@ -238,6 +242,7 @@ pub fn reconcile_trim(dir: &Path, name: &str) -> io::Result<()> {
     let trunk_len = fs::metadata(format::trunk_path(dir, name))?.len();
     if trunk_len == pre_comp_size {
         let _ = fs::remove_file(&rings_tmp);
+        let _ = fs::remove_file(dir.join(format!("{name}.{}.tmp", format::TRUNK_EXT)));
         let _ = fs::remove_file(&trim_p);
         reset_seq_if_odd(dir, name);
     } else if trunk_len == pre_comp_size.saturating_sub(aligned) {
@@ -267,6 +272,21 @@ pub fn reconcile_trim(dir: &Path, name: &str) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+/// [`reconcile_trim`] for a caller that is not the writer: only where no
+/// writer or mount has the store.
+pub fn reconcile_trim_if_idle(dir: &Path, name: &str) -> io::Result<()> {
+    if !format::trim_path(dir, name).exists() {
+        return Ok(());
+    }
+    let Some(_dir_lock) = lock_backing_shared(dir)? else {
+        return Ok(());
+    };
+    let Some(_file_lock) = lock_file_exclusive(dir, name)? else {
+        return Ok(());
+    };
+    reconcile_trim(dir, name)
 }
 
 /// Reset the collapse seqlock to even if a crash left it odd (see
@@ -1311,6 +1331,16 @@ impl FileStore {
         Ok(())
     }
 
+    /// Drop bytes past the last indexed chunk, left by a flush that never
+    /// reached the index. A `.trim` marker tells a landed cut by the
+    /// trunk's length, so that length has to be the indexed one.
+    fn trim_unindexed_tail(&self) -> io::Result<()> {
+        if self.trunk.metadata()?.len() > self.comp_size {
+            self.trunk.set_len(self.comp_size)?;
+        }
+        Ok(())
+    }
+
     /// Cut the first `k` chunks off this file: the remaining frames and a
     /// rebased index are written to temp files which are renamed over the
     /// originals, then the in-memory state is rebased to match. The
@@ -1343,6 +1373,8 @@ impl FileStore {
         let rings_p = format::rings_path(dir, name);
         let trunk_tmp = dir.join(format!("{name}.{}.tmp", format::TRUNK_EXT));
         let rings_tmp = dir.join(format!("{name}.{}.tmp", format::RINGS_EXT));
+        let trim_p = format::trim_path(dir, name);
+        self.trim_unindexed_tail()?;
         // Fallible section only builds the temp files; nothing here has
         // touched the live trunk/rings yet, so an error (ENOSPC, most
         // likely — exactly when this rewrite is tightest on space) just
@@ -1379,17 +1411,28 @@ impl FileStore {
             let _ = fs::remove_file(&rings_tmp);
             return Err(e);
         }
+        // Between the two renames below the trunk and the index disagree.
+        // The marker, durable with the staged index before either, lets
+        // reconcile_trim finish the cut: the new trunk is `comp_cut`
+        // shorter, with no sliver.
+        let marked = write_trim_marker(&trim_p, self.comp_size, comp_cut, 0)
+            .and_then(|()| File::open(dir)?.sync_all());
         // Odd for the same reason as collapse_head's window, though this
         // path swaps whole inodes rather than mutating in place: the rings
         // and the positional grain are renumbered together, and a reader
         // that sampled one before and the other after would pair two
-        // numberings and skip chunks. It has no .trim marker to reconcile
-        // from, so a crash inside the window leaves the counter odd until
-        // the next writer opens the store — the same as a crash mid-
-        // collapse, and readers retry rather than read stale offsets.
+        // numberings and skip chunks.
         let seq0 = read_seq(dir, name);
-        let _ = write_seq(dir, name, seq0 + 1);
-        fs::rename(&trunk_tmp, &trunk_p)?;
+        if let Err(e) = marked.and_then(|()| {
+            let _ = write_seq(dir, name, seq0 + 1);
+            fs::rename(&trunk_tmp, &trunk_p)
+        }) {
+            let _ = fs::remove_file(&trim_p);
+            let _ = fs::remove_file(&trunk_tmp);
+            let _ = fs::remove_file(&rings_tmp);
+            let _ = write_seq(dir, name, seq0);
+            return Err(e);
+        }
         // From here the files have changed under the offsets held in memory.
         fs::rename(&rings_tmp, &rings_p)
             .map_err(|e| self.break_with("committing the rebased index failed", e))?;
@@ -1401,6 +1444,7 @@ impl FileStore {
             let _ = fs::remove_file(format::grain_path(dir, name));
         }
         let _ = write_seq(dir, name, seq0 + 2);
+        let _ = fs::remove_file(&trim_p);
         self.trunk = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1462,6 +1506,8 @@ impl FileStore {
             let _ = fs::remove_file(&rings_tmp);
             let _ = fs::remove_file(&trim_p);
         };
+
+        self.trim_unindexed_tail()?;
 
         // Stage the rebased rings under a temp name — not yet the live
         // index — before touching the trunk at all.
@@ -3428,6 +3474,62 @@ mod tests {
         assert!(is_broken(&f.append(b"three\n", &cfg).unwrap_err()));
         assert!(is_broken(&f.flush_chunk(&cfg).unwrap_err()));
         assert!(is_broken(&f.read(0, 4).unwrap_err()));
+    }
+
+    /// A store of three chunks whose head cut stopped between the two
+    /// renames: the new trunk in place, the old index still live.
+    fn stopped_between_the_renames(dir: &Path, orphan: &[u8]) {
+        let cfg = test_cfg();
+        let mut f = FileStore::open(dir, "app", &cfg).unwrap();
+        for line in [&b"one one one\n"[..], b"two\n", b"three three\n"] {
+            f.append(line, &cfg).unwrap();
+            f.flush_chunk(&cfg).unwrap();
+        }
+        f.trunk.write_all_at(orphan, f.comp_size).unwrap();
+        let rings = format::rings_path(dir, "app");
+        let old = fs::read(&rings).unwrap();
+        fs::remove_file(&rings).unwrap();
+        fs::create_dir_all(rings.join("in-the-way")).unwrap();
+        assert!(f.remove_head(1, dir, "app").is_err());
+        fs::remove_dir_all(&rings).unwrap();
+        fs::write(&rings, old).unwrap();
+    }
+
+    fn assert_the_cut_was_finished(dir: &Path) {
+        let mut f = FileStore::open(dir, "app", &test_cfg()).unwrap();
+        assert_eq!(f.read(0, 100).unwrap(), b"two\nthree three\n");
+        assert!(!format::trim_path(dir, "app").exists());
+        assert_eq!(read_seq(dir, "app") % 2, 0);
+    }
+
+    #[test]
+    fn a_head_cut_stopped_between_its_renames_is_finished_at_open() {
+        let dir = TempDir::new();
+        stopped_between_the_renames(dir.path(), b"");
+        assert_the_cut_was_finished(dir.path());
+    }
+
+    #[test]
+    fn bytes_past_the_index_do_not_confuse_that_recovery() {
+        let dir = TempDir::new();
+        stopped_between_the_renames(dir.path(), b"never indexed");
+        assert_the_cut_was_finished(dir.path());
+    }
+
+    #[test]
+    fn a_reader_leaves_a_live_writers_marker_alone() {
+        let dir = TempDir::new();
+        stopped_between_the_renames(dir.path(), b"");
+        let marker = format::trim_path(dir.path(), "app");
+        {
+            let _writer = lock_file_exclusive(dir.path(), "app").unwrap().unwrap();
+            reconcile_trim_if_idle(dir.path(), "app").unwrap();
+            assert!(marker.exists());
+        }
+        let _no_forks = fork_guard();
+        reconcile_trim_if_idle(dir.path(), "app").unwrap();
+        assert!(!marker.exists());
+        assert_the_cut_was_finished(dir.path());
     }
 
     #[test]
