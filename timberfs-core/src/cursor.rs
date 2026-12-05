@@ -768,7 +768,7 @@ impl Standing {
         } else if self.at_live_edge() {
             "at the live edge".to_string()
         } else {
-            format!("{} behind", crate::query::human_duration(self.behind_ms))
+            format!("{} behind", crate::paths::human_duration(self.behind_ms))
         }
     }
 }

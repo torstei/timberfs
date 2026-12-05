@@ -14,6 +14,7 @@
 //! function with no clap plumbing.
 
 use std::path::{Path, PathBuf};
+pub use timberfs_core::paths::handle_of_logical;
 
 use anyhow::{bail, Context};
 
@@ -62,14 +63,6 @@ pub(crate) struct Forest {
 fn handle_of(rings_file_name: &str) -> Option<&str> {
     let stem = rings_file_name.strip_suffix(&format!(".{}", format::RINGS_EXT))?;
     Some(stem.strip_suffix(".log").unwrap_or(stem))
-}
-
-/// The handle of a store known by its LOGICAL name (`nginx.log`), as
-/// opposed to its `.rings` file. The same single-`.log` strip `handle_of`
-/// applies, exposed so `info` and `list` cannot disagree about what a
-/// store is called.
-pub fn handle_of_logical(name: &str) -> &str {
-    name.strip_suffix(".log").unwrap_or(name)
 }
 
 /// Resolve a user-supplied source argument to a store path. A full path,

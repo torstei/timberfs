@@ -8,7 +8,7 @@ Run the same gates CI enforces:
 scripts/check.sh
 ```
 
-It runs `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`,
+It runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 and `cargo build --release` — the CI `checks` job, locally, so a formatting or
 clippy slip is caught before it costs a round-trip.
 

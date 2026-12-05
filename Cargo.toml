@@ -12,6 +12,9 @@ description = "Append-only, transparently compressed, write-time-indexed filesys
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/torstei/timberfs"
 
+[workspace]
+members = ["timberfs-core"]
+
 [[bin]]
 name = "timberfs"
 path = "src/main.rs"
@@ -30,6 +33,8 @@ path = "src/timber_otlp.rs"
 
 [dependencies]
 anyhow = "1"
+# The version is the placeholder too, stamped with this one.
+timberfs-core = { path = "timberfs-core", version = "=0.0.0" }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 # default-features off: skip the libfuse C linkage (pure-Rust mount via

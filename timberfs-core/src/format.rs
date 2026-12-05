@@ -312,7 +312,7 @@ pub fn header_store_id(buf: &[u8]) -> Option<[u8; 16]> {
 /// creation: a header whose id field is all zero, which `header_store_id`
 /// reads as carrying none. That is the only way a store without an
 /// identity still comes about, so it is the only way to test one.
-#[cfg(test)]
+#[doc(hidden)]
 pub fn clear_carried_identity(dir: &Path, name: &str) -> io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)

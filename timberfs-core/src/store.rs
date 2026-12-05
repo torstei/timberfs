@@ -2138,12 +2138,12 @@ pub fn lock_file_exclusive(dir: &Path, name: &str) -> io::Result<Option<File>> {
 /// Deliberately not worked around in the product. The window is inherent
 /// to fork+exec, and what distinguishes an inherited descriptor from a
 /// live holder is the RECORDED PID, which is why followers record one.
-#[cfg(test)]
+#[doc(hidden)]
 pub static FORK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Take it, poison and all: a test that panicked while holding it has
 /// nothing to protect any more.
-#[cfg(test)]
+#[doc(hidden)]
 pub fn fork_guard() -> std::sync::MutexGuard<'static, ()> {
     FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner())
 }

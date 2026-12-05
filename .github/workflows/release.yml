@@ -205,7 +205,7 @@ jobs:
         # --allow-dirty: the dirt IS the stamp. The tree differs from the
         # tag by exactly the version this release is named after, which is
         # the one difference a publish is entitled to.
-        run: cargo publish --allow-dirty
+        run: cargo publish --workspace --allow-dirty
 
   # Rebuild and redeploy the apt repository on GitHub Pages with the new
   # release included. (A separate `on: release` workflow would never fire:

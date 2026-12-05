@@ -1798,6 +1798,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
+ "timberfs-core",
+ "zstd",
+]
+
+[[package]]
+name = "timberfs-core"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "libc",
+ "regex",
+ "serde_json",
  "zstd",
 ]
 

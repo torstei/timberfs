@@ -112,7 +112,8 @@ pub struct SapEntry {
 /// or the first CRC mismatch. Returns the entries and how many bytes of
 /// `buf` they occupy — the caller truncates the file to
 /// `HEADER_LEN + that` before resuming appends.
-pub(crate) fn parse_records(buf: &[u8]) -> (Vec<SapEntry>, usize) {
+#[doc(hidden)]
+pub fn parse_records(buf: &[u8]) -> (Vec<SapEntry>, usize) {
     let mut entries = Vec::new();
     let mut off = 0usize;
     loop {
