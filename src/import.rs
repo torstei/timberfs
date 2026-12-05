@@ -1090,7 +1090,7 @@ pub fn cmd_import(
         );
     }
 
-    st.flush_all();
+    crate::store::report(st.flush_all());
     // Declared retention is maintained by every writer (the manifest is
     // the truth). Trim BEFORE index maintenance: a head-drop deletes the
     // grain, and the declared-index pass right below rebuilds it.

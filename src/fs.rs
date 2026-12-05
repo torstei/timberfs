@@ -874,7 +874,7 @@ pub fn mount(
                 // down (lazily, no busy-hang), and the supervisor restarts us
                 // on the new binary via RestartForceExitStatus.
                 if watch.as_ref().is_some_and(|w| w.changed()) {
-                    store.lock().unwrap().flush_all();
+                    crate::store::report(store.lock().unwrap().flush_all());
                     std::process::exit(crate::store::EXIT_BINARY_UPGRADED);
                 }
                 let (dir, names) = {
@@ -950,13 +950,13 @@ pub fn mount(
                         Err(e) => eprintln!("timberfs: {name}: retention failed: {e}"),
                     }
                 }
-                store.lock().unwrap().flush_aged();
-                store.lock().unwrap().sap_sync_all();
+                crate::store::report(store.lock().unwrap().flush_aged());
+                crate::store::report(store.lock().unwrap().sap_sync_all());
                 // `set wal=true|false` on a mounted store, applied within
                 // a second like retention — gated on the same stat, so a
                 // steady state re-reads nothing.
                 if manifest_moved {
-                    store.lock().unwrap().sync_wal_declarations();
+                    crate::store::report(store.lock().unwrap().sync_wal_declarations());
                 }
                 // Keep each declared index current, as the appender and the
                 // network intakes do. After the flush above, so this tick's
@@ -1019,7 +1019,7 @@ pub fn mount(
         }
         r => r,
     };
-    store.lock().unwrap().flush_all();
+    crate::store::report(store.lock().unwrap().flush_all());
     result?;
     Ok(())
 }

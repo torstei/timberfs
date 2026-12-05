@@ -273,15 +273,15 @@ pub fn spawn_maintenance(
         // Binary upgraded on disk: flush and exit for a clean re-exec
         // (the supervisor restarts us on the new one).
         if watch.as_ref().is_some_and(|w| w.changed()) {
-            store.lock().unwrap().flush_all();
+            crate::store::report(store.lock().unwrap().flush_all());
             // Index what we flushed before the re-exec, off the lock:
             // a full rebuild here would otherwise delay shutdown past
             // systemd's stop timeout.
             extend_declared_grain(&dir, &name);
             std::process::exit(crate::store::EXIT_BINARY_UPGRADED);
         }
-        store.lock().unwrap().flush_aged();
-        store.lock().unwrap().sap_sync_all();
+        crate::store::report(store.lock().unwrap().flush_aged());
+        crate::store::report(store.lock().unwrap().sap_sync_all());
         let (p, reparsed, fields) = {
             let mut pol = policy.lock().unwrap();
             (pol.refresh(), pol.reparsed, pol.fields.clone())
@@ -290,7 +290,7 @@ pub fn spawn_maintenance(
         // like retention — only when the manifest actually changed, so a
         // steady state stays one stat per tick.
         if reparsed {
-            store.lock().unwrap().sync_wal_declarations();
+            crate::store::report(store.lock().unwrap().sync_wal_declarations());
         }
         // One TickInterest per tick: it reads the registry at most once,
         // and only if the policy actually declares the axis.
@@ -330,7 +330,9 @@ pub fn take_writer_lock(
     if wait.is_zero() {
         Ok(store::lock_file_exclusive(dir, name)?)
     } else {
-        Ok(store::lock_file_exclusive_waiting(dir, name, wait)?)
+        Ok(store::lock_file_exclusive_waiting(
+            dir, name, wait, stopping,
+        )?)
     }
 }
 
@@ -517,14 +519,14 @@ pub fn cmd_append(
                 continue;
             }
             Err(e) => {
-                store.lock().unwrap().flush_all();
+                crate::store::report(store.lock().unwrap().flush_all());
                 extend_declared_grain(&dir, &name);
                 return Err(e.into());
             }
         }
     }
 
-    store.lock().unwrap().flush_all();
+    crate::store::report(store.lock().unwrap().flush_all());
     let (p, fields) = {
         let mut pol = policy.lock().unwrap();
         (pol.refresh(), pol.fields.clone())

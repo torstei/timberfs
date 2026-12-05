@@ -212,7 +212,7 @@ fn migrate_rings(dir: &Path, name: &str) -> io::Result<()> {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
-    eprintln!(
+    crate::warning!(
         "timberfs: {name}: rings migrated to {} — {} chunk(s) numbered from 0",
         String::from_utf8_lossy(format::RINGS_MAGIC),
         records.len()
@@ -259,7 +259,7 @@ pub fn reconcile_trim(dir: &Path, name: &str) -> io::Result<()> {
         let _ = fs::remove_file(&trim_p);
         reset_seq_if_odd(dir, name);
     } else {
-        eprintln!(
+        crate::warning!(
             "timberfs: {name}: .trim marker doesn't match the trunk size \
              ({trunk_len} bytes; expected {pre_comp_size} or {}) — leaving it \
              for manual recovery",
@@ -276,7 +276,7 @@ fn reset_seq_if_odd(dir: &Path, name: &str) {
     let seq = read_seq(dir, name);
     if seq % 2 == 1 {
         if let Err(e) = write_seq(dir, name, seq + 1) {
-            eprintln!(
+            crate::warning!(
                 "timberfs: {name}: resetting the collapse seqlock during \
                  reconcile failed ({e}); readers retry until the next writer opens it"
             );
@@ -583,7 +583,7 @@ impl FileStore {
         let trunk_len = trunk.metadata()?.len();
         while let Some(last) = chunks.last() {
             if last.comp_end() > trunk_len {
-                eprintln!("timberfs: {name}: dropping index record for truncated chunk");
+                crate::warning!("timberfs: {name}: dropping index record for truncated chunk");
                 chunks.pop();
             } else {
                 break;
@@ -625,7 +625,7 @@ impl FileStore {
                 let _ = fs::remove_file(&seal_p);
             } else {
                 if seal.base > comp_size {
-                    eprintln!(
+                    crate::warning!(
                         "timberfs: {name}: .sap.seal's base ({}) exceeds the trunk's \
                          compressed size ({comp_size}) — the trunk shrank underneath an \
                          interrupted flush; replaying the sealed entries anyway \
@@ -687,11 +687,12 @@ impl FileStore {
                 // left stale by a crash inside a refresh (append_frames or
                 // a head trim) are re-stamped here, not trusted.
                 if live.base != comp_size || live.uncomp_base != buffer_start {
-                    eprintln!(
+                    crate::warning!(
                         "timberfs: {name}: the sap's recorded bases ({}, {}) disagree \
                          with the store ({comp_size}, {buffer_start}); trusting the \
                          store and refreshing the header",
-                        live.base, live.uncomp_base
+                        live.base,
+                        live.uncomp_base
                     );
                     live_sap.refresh_base(comp_size, buffer_start)?;
                 }
@@ -915,7 +916,7 @@ impl FileStore {
             match sap::Sap::create(&sap_p, self.comp_size, self.buffer_start) {
                 Ok(fresh) => self.wal = Some(fresh),
                 Err(e) => {
-                    eprintln!(
+                    crate::warning!(
                         "timberfs: {}: starting the next wal segment failed ({e}); \
                          wal durability is off for this store until it is reopened",
                         self.name
@@ -1332,7 +1333,7 @@ impl FileStore {
         fs::rename(&trunk_tmp, &trunk_p)?;
         fs::rename(&rings_tmp, &rings_p)?;
         if let Err(e) = crate::grain::rebase_head(dir, name, k) {
-            eprintln!(
+            crate::warning!(
                 "timberfs: {name}: rebasing the token index after a head-drop failed \
                  ({e}); dropping it — the next write rebuilds it"
             );
@@ -1467,13 +1468,13 @@ impl FileStore {
         // the next startup reconcile the landed cut (mirrors the
         // binary-upgrade exit in the same thread).
         if let Err(e) = stamp_skippable_frame(&self.trunk, sliver) {
-            eprintln!(
+            crate::warning!(
                 "timberfs: {name}: skippable-frame stamp failed after collapse ({e}); \
                  `zstd -dc` recovery needs a `timberfs reindex` until then"
             );
         }
         if let Err(e) = fs::rename(&rings_tmp, &rings_p) {
-            eprintln!(
+            crate::warning!(
                 "timberfs: {name}: FATAL: collapse landed but committing the rebased \
                  index failed ({e}); exiting so no write lands at a stale offset — \
                  the .trim marker reconciles it on restart"
@@ -1486,7 +1487,7 @@ impl FileStore {
         // be observable apart, or a reader pairs one numbering with the
         // other and skips chunks it should have read.
         if let Err(e) = crate::grain::rebase_head(dir, name, k) {
-            eprintln!(
+            crate::warning!(
                 "timberfs: {name}: rebasing the token index after a head-drop failed \
                  ({e}); dropping it — the next write rebuilds it"
             );
@@ -1500,7 +1501,7 @@ impl FileStore {
         // leaves the counter odd with the marker present — reconcile_trim
         // resets it too, so the next writer open still clears it.
         if let Err(e) = write_seq(dir, name, seq0 + 2) {
-            eprintln!(
+            crate::warning!(
                 "timberfs: {name}: resetting the collapse seqlock failed ({e}); \
                  readers retry until the next collapse or reconcile"
             );
@@ -1510,7 +1511,7 @@ impl FileStore {
         self.rings = match OpenOptions::new().read(true).write(true).open(&rings_p) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!(
+                crate::warning!(
                     "timberfs: {name}: FATAL: collapse landed but reopening the rebased \
                      index failed ({e}); exiting so no write lands at a stale offset — \
                      the .trim marker reconciles it on restart"
@@ -1536,7 +1537,7 @@ impl FileStore {
         // narrow future crash window, never data loss (replay still wins).
         if let Some(wal) = &mut self.wal {
             if let Err(e) = wal.refresh_base(self.comp_size, self.buffer_start) {
-                eprintln!(
+                crate::warning!(
                     "timberfs: {name}: refreshing the wal segment's base after collapse \
                      failed ({e}); harmless unless a crash lands before the next flush"
                 );
@@ -1561,6 +1562,42 @@ pub struct RotateStats {
     /// record name a range a follower can be compared against.
     pub first_seq: u64,
     pub last_seq: u64,
+}
+
+/// One file's share of a maintenance step that failed; the others were
+/// still attempted.
+#[derive(Debug)]
+pub struct FileError {
+    pub name: String,
+    pub context: &'static str,
+    pub error: io::Error,
+}
+
+impl FileError {
+    fn new(name: &str, context: &'static str, error: io::Error) -> FileError {
+        FileError {
+            name: name.to_string(),
+            context,
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timberfs: {}: {}: {}",
+            self.name, self.context, self.error
+        )
+    }
+}
+
+/// Print what a maintenance step could not do.
+pub fn report(errors: Vec<FileError>) {
+    for e in errors {
+        crate::warning!("{e}");
+    }
 }
 
 pub struct Store {
@@ -1662,29 +1699,30 @@ impl Store {
 
     /// Called by the background flusher thread: force out buffers whose
     /// oldest byte is older than the configured flush age.
-    pub fn flush_aged(&mut self) {
+    #[must_use]
+    pub fn flush_aged(&mut self) -> Vec<FileError> {
+        let mut errors = Vec::new();
         let now = now_ms();
         let cfg = self.cfg;
         for (name, f) in self.files.iter_mut() {
             if let Some(age) = f.buffer_age_ms(now) {
                 if age >= cfg.flush_age_ms {
                     if let Err(e) = f.flush_chunk(&cfg) {
-                        eprintln!("timberfs: {name}: background flush failed: {e}");
+                        errors.push(FileError::new(name, "background flush failed", e));
                     }
                 }
             }
         }
+        errors
     }
 
-    /// Called by the same 1-second maintenance tick as `flush_aged`: the
-    /// wal's own durability point, independent of the chunk flush
-    /// schedule — a plain wal-declared writer's power-loss window shrinks
-    /// from `flush_age` to this tick interval.
     /// Apply `set wal=…` to every file this store holds; announces each
     /// change, because a writer quietly changing its durability and
     /// visibility properties is exactly what an operator needs to see
     /// having happened.
-    pub fn sync_wal_declarations(&mut self) {
+    #[must_use]
+    pub fn sync_wal_declarations(&mut self) -> Vec<FileError> {
+        let mut errors = Vec::new();
         let cfg = self.cfg;
         for (name, f) in self.files.iter_mut() {
             let declared = crate::bark::wal_declared(&f.dir, name);
@@ -1698,17 +1736,29 @@ impl Store {
                     }
                 ),
                 Ok(false) => {}
-                Err(e) => eprintln!("timberfs: {name}: applying the wal declaration failed: {e}"),
+                Err(e) => errors.push(FileError::new(
+                    name,
+                    "applying the wal declaration failed",
+                    e,
+                )),
             }
         }
+        errors
     }
 
-    pub fn sap_sync_all(&mut self) {
+    /// Called by the same 1-second maintenance tick as `flush_aged`: the
+    /// wal's own durability point, independent of the chunk flush
+    /// schedule — a plain wal-declared writer's power-loss window shrinks
+    /// from `flush_age` to this tick interval.
+    #[must_use]
+    pub fn sap_sync_all(&mut self) -> Vec<FileError> {
+        let mut errors = Vec::new();
         for (name, f) in self.files.iter_mut() {
             if let Err(e) = f.sap_sync() {
-                eprintln!("timberfs: {name}: wal sync failed: {e}");
+                errors.push(FileError::new(name, "wal sync failed", e));
             }
         }
+        errors
     }
 
     /// Time-based rotation: move every chunk of `source` written entirely
@@ -1785,13 +1835,16 @@ impl Store {
     }
 
     /// Final flush + sync of everything, used on unmount.
-    pub fn flush_all(&mut self) {
+    #[must_use]
+    pub fn flush_all(&mut self) -> Vec<FileError> {
+        let mut errors = Vec::new();
         let cfg = self.cfg;
         for (name, f) in self.files.iter_mut() {
             if let Err(e) = f.sync(&cfg) {
-                eprintln!("timberfs: {name}: flush on unmount failed: {e}");
+                errors.push(FileError::new(name, "flush on unmount failed", e));
             }
         }
+        errors
     }
 
     /// Continuous retention (the appender's --retain / --retain-size, plus
@@ -2008,6 +2061,7 @@ pub fn lock_file_exclusive_waiting(
     dir: &Path,
     name: &str,
     timeout: Duration,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<Option<File>> {
     // The lock file is never unlinked, so one open fd serves every
     // attempt (flock is per open file description, not per path).
@@ -2017,10 +2071,10 @@ pub fn lock_file_exclusive_waiting(
         if flock_nb(&f, libc::LOCK_EX)? {
             return Ok(Some(f));
         }
-        // A stop signal during the wait is an answer too: give up now
+        // A stop request during the wait is an answer too: give up now
         // rather than keeping the supervisor waiting on a lock we are
         // about to stop wanting.
-        if crate::append::stopping() {
+        if cancelled() {
             return Ok(None);
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -2318,6 +2372,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn what_open_has_to_say_is_captured_with_the_result() {
+        let dir = TempDir::new();
+        crate::bark::declare_wal(dir.path(), "app").unwrap();
+        std::fs::write(format::sap_path(dir.path(), "app"), b"junk").unwrap();
+
+        let (opened, notices) =
+            crate::note::capture(|| FileStore::open(dir.path(), "app", &test_cfg()));
+
+        opened.unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].level, crate::note::Level::Warning);
+        assert!(notices[0].message.contains("no valid sap header"));
     }
 
     #[test]
@@ -2771,7 +2840,7 @@ mod tests {
             files: BTreeMap::new(),
         };
         st.files.insert("app".to_string(), f);
-        st.flush_aged();
+        report(st.flush_aged());
         let f = st.files.get("app").unwrap();
         assert!(f.buffer.is_empty(), "the aged buffer must have been sealed");
         assert_eq!(f.chunks.len(), 1);

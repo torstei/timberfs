@@ -166,7 +166,7 @@ pub fn replay(path: &Path) -> io::Result<Option<SapReplay>> {
         Err(e) => return Err(e),
     };
     if buf.len() < HEADER_LEN as usize || &buf[..8] != SAP_MAGIC {
-        eprintln!(
+        crate::warning!(
             "timberfs: {} has no valid sap header — nothing to recover from it; removing",
             path.display()
         );

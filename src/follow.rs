@@ -846,7 +846,7 @@ pub fn cmd_follow(
     // Stopped: commit what is committable and make it durable. A trailing
     // fragment is deliberately left — the next run resumes against the
     // store's own lines, so it arrives complete rather than split in two.
-    store.lock().unwrap().flush_all();
+    crate::store::report(store.lock().unwrap().flush_all());
     if crate::bark::index_declared(&dir, &name) {
         let _ = crate::grain::extend_grain(&dir, &name);
     }
@@ -1082,7 +1082,7 @@ mod tests {
         }
 
         fn stop(self) -> Mutex<Store> {
-            self.store.lock().unwrap().flush_all();
+            crate::store::report(self.store.lock().unwrap().flush_all());
             self.store
         }
     }
