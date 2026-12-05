@@ -16,8 +16,6 @@
 //! startup, and once more at shutdown. See Store::enforce_retention for
 //! the hysteresis rules.
 
-use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +25,11 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 
-use crate::query::{fmt_ms, resolve_backing};
+use crate::note::Notice;
+use crate::query::fmt_ms;
 use crate::store::{self, Config, Store};
+pub use crate::writer::LivePolicy;
+use crate::writer::{Declarations, Existing, IndexJob, Options, Reason, Tick, Writer};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -121,65 +122,6 @@ pub fn parse_size_bytes(s: &str) -> anyhow::Result<u64> {
     Ok((v * mult as f64) as u64)
 }
 
-/// The store's retention policy, re-read from the manifest on every
-/// tick: `timberfs set retain=30d` on a LIVE log takes effect within a
-/// second, no restart (restarting the writer means restarting whatever
-/// pipes into it — usually user-visible). A manifest that stops parsing
-/// mid-flight keeps the LAST GOOD policy with one warning: never
-/// silently unbounded, never a dead producer.
-pub struct LivePolicy {
-    pub dir: std::path::PathBuf,
-    pub name: String,
-    pub last: crate::bark::Retention,
-    /// What this store's followers are matched AGAINST — its labels, its
-    /// name and its identity — re-derived on the same reparse as the
-    /// policy. Paired with it on purpose: a label is a manifest change,
-    /// and so is the mint that gives a store an identity, so the one stat
-    /// already being taken catches every way this can move.
-    pub fields: serde_json::Map<String, serde_json::Value>,
-    pub warned: bool,
-    /// (mtime, len) of the manifest at the last parse: the file almost
-    /// never changes, so the once-a-second re-read is a stat until it does.
-    pub stamp: Option<(Option<std::time::SystemTime>, u64)>,
-    /// Set by `refresh` when the manifest was actually re-read: the cue
-    /// for the OTHER declared properties to be applied too (the wal),
-    /// without each of them stat-ing the same file again.
-    pub reparsed: bool,
-}
-
-impl LivePolicy {
-    pub fn refresh(&mut self) -> crate::bark::Retention {
-        let cur = std::fs::metadata(crate::format::bark_path(&self.dir, &self.name))
-            .ok()
-            .map(|m| (m.modified().ok(), m.len()));
-        self.reparsed = false;
-        if cur == self.stamp {
-            return self.last;
-        }
-        self.stamp = cur;
-        self.reparsed = true;
-        self.fields = crate::follower::subject_of(&self.dir, &self.name);
-        match crate::bark::declared_retention(&self.dir, &self.name) {
-            Ok(p) => {
-                self.warned = false;
-                self.last = p;
-                p
-            }
-            Err(e) => {
-                if !self.warned {
-                    eprintln!(
-                        "timberfs: {}: manifest unreadable ({e}); keeping the previous \
-                         retention policy (fix it with `timberfs set`)",
-                        self.name
-                    );
-                    self.warned = true;
-                }
-                self.last
-            }
-        }
-    }
-}
-
 /// Flushed chunks of one store; 0 if it is gone (it never is here — the
 /// appender owns it for the whole run).
 fn chunk_count(store: &Mutex<Store>, name: &str) -> usize {
@@ -229,13 +171,7 @@ pub fn run_retention(
     );
     match result {
         Ok(Some(stats)) => {
-            eprintln!(
-                "timberfs: {name}: retention dropped {} chunk(s), {} compressed bytes, written {} .. {}",
-                stats.chunks_moved,
-                stats.comp_bytes,
-                fmt_ms(stats.first_write_ms),
-                fmt_ms(stats.last_write_ms)
-            );
+            report_dropped(name, &stats);
             // The one thing that is owed rather than nice: when the budget
             // overrode a retaining follower, exactly what it cost.
             if let Some(record) = crate::follower::override_record(name, &policy, &stats, &held) {
@@ -337,34 +273,91 @@ pub fn take_writer_lock(
     }
 }
 
-/// The message for a lock we could not get: name the holder if it
-/// recorded itself, and say that we waited, so a reload handoff that
-/// really is stuck reads differently from two writers started by mistake.
+/// The message for a lock we could not get.
 pub fn writer_conflict(dir: &Path, name: &str, wait_secs: f64) -> String {
-    let waited = if wait_secs > 0.0 {
-        format!(" — still held after waiting {}s", fmt_secs(wait_secs))
-    } else {
-        String::new()
-    };
-    match store::describe_file_writer(dir, name) {
-        Some(who) => format!(
-            "{name} already has a writer: {who}{waited}; one writer per log, \
-             so that one must exit before this one can take over"
-        ),
-        None => format!(
-            "{name} already has a writer (another timberfs writer or a \
-             rotation){waited}"
-        ),
+    crate::writer::busy_message(
+        name,
+        store::describe_file_writer(dir, name).as_deref(),
+        Duration::from_secs_f64(wait_secs.max(0.0)),
+    )
+}
+
+fn say(notices: Vec<Notice>) {
+    for n in notices {
+        crate::note::emit(n.level, format_args!("{}", n.message));
     }
 }
 
-/// Seconds without a trailing ".0" on the whole ones.
-fn fmt_secs(s: f64) -> String {
-    if s.fract() == 0.0 {
-        format!("{}", s as u64)
-    } else {
-        format!("{s}")
+/// Print what a [`Writer`] reports, exiting on a store that needs a reopen.
+fn report_tick(name: &str, tick: Tick) {
+    say(tick.notices);
+    for e in tick.errors {
+        store::exit_if_broken(&e.error);
+        eprintln!("{e}");
     }
+    if let Some(retained) = tick.retention {
+        report_dropped(name, &retained.stats);
+        if let Some(record) = retained.override_record {
+            eprintln!("{record}");
+        }
+    }
+}
+
+fn report_dropped(name: &str, stats: &store::RotateStats) {
+    eprintln!(
+        "timberfs: {name}: retention dropped {} chunk(s), {} compressed bytes, written {} .. {}",
+        stats.chunks_moved,
+        stats.comp_bytes,
+        fmt_ms(stats.first_write_ms),
+        fmt_ms(stats.last_write_ms)
+    );
+}
+
+fn run_index_job(name: &str, job: Option<IndexJob>, failed: &str) {
+    if let Some(job) = job {
+        let (result, notices) = job.run();
+        say(notices);
+        if let Err(e) = result {
+            eprintln!("timberfs: {name}: {failed}: {e}");
+        }
+    }
+}
+
+/// Flush, then index what was flushed with the writer unlocked: a full
+/// rebuild under the lock could delay shutdown past systemd's stop timeout.
+fn flush_and_index(writer: &Mutex<Option<Writer>>, name: &str) {
+    let job = match writer.lock().unwrap().as_mut() {
+        Some(w) => {
+            report_tick(name, w.flush());
+            w.index_job()
+        }
+        None => None,
+    };
+    run_index_job(name, job, "grain extend failed");
+}
+
+/// The appender's once-a-second thread: the writer's tick, and a clean
+/// exit when this binary is replaced on disk. Ends when the writer has
+/// been closed.
+fn keep_writer(writer: Arc<Mutex<Option<Writer>>>, name: String, exit_on_upgrade: bool) {
+    let watch = if exit_on_upgrade {
+        crate::store::BinaryWatch::current()
+    } else {
+        None
+    };
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(1000));
+        if watch.as_ref().is_some_and(|w| w.changed()) {
+            flush_and_index(&writer, &name);
+            std::process::exit(crate::store::EXIT_BINARY_UPGRADED);
+        }
+        let Some(mut tick) = writer.lock().unwrap().as_mut().map(Writer::tick) else {
+            return;
+        };
+        let job = tick.index.take();
+        report_tick(&name, tick);
+        run_index_job(&name, job, "background grain extend failed");
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -377,110 +370,41 @@ pub fn cmd_append(
     exit_on_upgrade: bool,
     wait_for_writer: f64,
 ) -> anyhow::Result<()> {
-    // Validate the flags up front; they are persisted below.
-    retain.map(parse_duration_ms).transpose()?;
-    retain_size.map(parse_size_bytes).transpose()?;
-    if crate::query::is_bundle(target) {
-        bail!(
-            "{} is a .timber transfer bundle — bundles are read-only \
-             (query/index/export work directly on them); import it into a \
-             log to write",
-            target.display()
-        );
-    }
-    crate::query::ensure_dest_is_not_plain_file(target, "append")?;
-    let (dir, name) = resolve_backing(target)?;
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("creating backing directory {}", dir.display()))?;
-
-    let _dir_lock = match store::lock_backing_shared(&dir)? {
-        Some(f) => f,
-        None => {
-            let mounted = store::read_lock_mountpoint(&dir)
-                .map(|m| format!(" (mounted on {})", m.display()))
-                .unwrap_or_default();
-            bail!(
-                "backing directory {} is served by a timberfs mount{mounted}; \
-                 write through the mount instead, or unmount first",
-                dir.display()
-            );
+    let options = Options {
+        chunk_size: cfg.chunk_size,
+        level: cfg.level,
+        flush_age: Duration::from_millis(cfg.flush_age_ms),
+        wait_for_writer: Duration::from_millis((wait_for_writer.max(0.0) * 1000.0) as u64),
+        cancelled: stopping,
+        holder: "appender".to_string(),
+        // The flags declare: they are properties of the log, and this run
+        // reads them from the manifest like every writer.
+        existing: Existing::Overwrite,
+    };
+    let declare = Declarations {
+        wal,
+        retain: retain.map(str::to_string),
+        retain_size: retain_size.map(str::to_string),
+        ..Declarations::default()
+    };
+    let mut writer = match Writer::open(target, &options, &declare) {
+        Ok(w) => w,
+        Err(e) => {
+            say(e.notices);
+            match e.reason {
+                Reason::Invalid(why) => return Err(why),
+                other => bail!("{other}"),
+            }
         }
     };
-    let file_lock = match take_writer_lock(&dir, &name, wait_for_writer)? {
-        Some(f) => f,
-        None => bail!(writer_conflict(&dir, &name, wait_for_writer)),
-    };
-    store::write_lock_info(
-        &file_lock,
-        &format!("appender pid={}\n", std::process::id()),
-    )?;
-
-    // --wal DECLARES, like --index: written into the manifest before this
-    // run's own FileStore::open so it takes effect immediately, not just
-    // for the next writer.
-    if wal {
-        crate::bark::declare_wal(&dir, &name)?;
-    }
-    let mut st = Store {
-        dir: dir.clone(),
-        cfg,
-        files: BTreeMap::new(),
-    };
-    st.create(&name)?;
-    let store = Arc::new(Mutex::new(st));
-
-    // --retain/--retain-size DECLARE (like import --index): the policy is
-    // written into the manifest, and this run — like every writer — reads
-    // it from there. Retention is a property of the log, not of whoever
-    // happens to be writing it.
-    if retain.is_some() || retain_size.is_some() {
-        let mut map = crate::bark::load(&dir, &name).unwrap_or_default();
-        if let Some(r) = retain {
-            map.insert(
-                "retain".to_string(),
-                serde_json::Value::String(r.to_string()),
-            );
-        }
-        if let Some(r) = retain_size {
-            map.insert(
-                "retain_size".to_string(),
-                serde_json::Value::String(r.to_string()),
-            );
-        }
-        crate::bark::save(&dir, &name, &map)?;
-    }
-    let policy = Arc::new(Mutex::new(LivePolicy {
-        dir: dir.clone(),
-        name: name.clone(),
-        last: crate::bark::Retention::default(),
-        fields: Default::default(),
-        warned: false,
-        stamp: None,
-        reparsed: false,
-    }));
+    let dir = writer.dir().to_path_buf();
+    let name = writer.name().to_string();
 
     // Catch up on retention from before this run, then keep enforcing.
-    {
-        let (p, fields) = {
-            let mut pol = policy.lock().unwrap();
-            (pol.refresh(), pol.fields.clone())
-        };
-        run_retention(
-            &store,
-            &name,
-            p,
-            &fields,
-            &mut crate::follower::TickInterest::default(),
-        );
-    }
+    report_tick(&name, writer.tick());
 
-    spawn_maintenance(
-        Arc::clone(&store),
-        dir.clone(),
-        name.clone(),
-        Arc::clone(&policy),
-        exit_on_upgrade,
-    );
+    let writer = Arc::new(Mutex::new(Some(writer)));
+    keep_writer(Arc::clone(&writer), name.clone(), exit_on_upgrade);
 
     install_signal_handlers();
     eprintln!(
@@ -506,42 +430,29 @@ pub fn cmd_append(
                 break;
             }
             Ok(n) => {
-                let mut s = store.lock().unwrap();
-                let cfg = s.cfg;
-                let f = s.files.get_mut(&name).unwrap();
-                f.append(&buf[..n], &cfg)?;
+                let mut held = writer.lock().unwrap();
+                let w = held.as_mut().expect("closed only after this loop");
+                w.append_bytes(store::now_ms(), &buf[..n])?;
                 // One read(2) from the producer is one batch: make it
                 // visible to a live tail now instead of at the next tick
-                // (the tick's sap_sync reports any failure here).
-                let _ = f.sap_flush();
+                // (the tick's wal sync reports any failure here).
+                let _ = w.publish();
+                say(w.take_notices());
                 total += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 continue;
             }
             Err(e) => {
-                crate::store::report(store.lock().unwrap().flush_all());
-                extend_declared_grain(&dir, &name);
+                flush_and_index(&writer, &name);
                 return Err(e.into());
             }
         }
     }
 
-    crate::store::report(store.lock().unwrap().flush_all());
-    let (p, fields) = {
-        let mut pol = policy.lock().unwrap();
-        (pol.refresh(), pol.fields.clone())
-    };
-    run_retention(
-        &store,
-        &name,
-        p,
-        &fields,
-        &mut crate::follower::TickInterest::default(),
-    );
-    // Last: index everything this run flushed, retention included, so a
-    // short-lived appender still leaves a complete index behind.
-    extend_declared_grain(&dir, &name);
+    if let Some(w) = writer.lock().unwrap().take() {
+        report_tick(&name, w.close());
+    }
     eprintln!(
         "timberfs: appended {} bytes to {} ({})",
         total,

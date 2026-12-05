@@ -828,6 +828,39 @@ fn validate_cursors_dir(v: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One declared property as the manifest should hold it, validated.
+pub(crate) fn setting(k: &str, v: &str) -> anyhow::Result<Value> {
+    if PROTECTED.contains(&k) {
+        bail!("\"{k}\" is identity/lineage — a fact, not a setting");
+    }
+    match k {
+        "retain" => {
+            crate::append::parse_duration_ms(v)?;
+        }
+        "retain_size" => {
+            crate::append::parse_size_bytes(v)?;
+        }
+        _ if BOOLEAN_KEYS.contains(&k) => return declared_value(k, v),
+        "timestamp_regex" => {
+            let re = regex::Regex::new(v)
+                .with_context(|| "\"timestamp_regex\" does not compile".to_string())?;
+            if re.captures_len() < 2 {
+                bail!("\"timestamp_regex\" needs one capture group around the timestamp");
+            }
+        }
+        "timestamp_format" => {
+            if chrono::format::StrftimeItems::new(v)
+                .any(|i| matches!(i, chrono::format::Item::Error))
+            {
+                bail!("\"timestamp_format\" is not a valid chrono format string");
+            }
+        }
+        "cursors" => validate_cursors_dir(v)?,
+        _ => {}
+    }
+    Ok(Value::String(v.to_string()))
+}
+
 /// `timberfs set`: declare or change a store's properties in its manifest
 /// — validated and atomic, which hand-editing the JSON is not. Known
 /// settings are parse-checked (retain/retain_size/index); everything else
@@ -879,42 +912,8 @@ pub fn declare(
         let Some((k, v)) = kv.split_once('=') else {
             bail!("set wants KEY=VALUE, got {kv:?}");
         };
-        let (k, v) = (k.trim(), v.to_string());
-        if PROTECTED.contains(&k) {
-            bail!("\"{k}\" is identity/lineage — a fact, not a setting");
-        }
-        let value = match k {
-            "retain" => {
-                crate::append::parse_duration_ms(&v)?;
-                Value::String(v)
-            }
-            "retain_size" => {
-                crate::append::parse_size_bytes(&v)?;
-                Value::String(v)
-            }
-            _ if BOOLEAN_KEYS.contains(&k) => declared_value(k, &v)?,
-            "timestamp_regex" => {
-                let re = regex::Regex::new(&v)
-                    .with_context(|| "\"timestamp_regex\" does not compile".to_string())?;
-                if re.captures_len() < 2 {
-                    bail!("\"timestamp_regex\" needs one capture group around the timestamp");
-                }
-                Value::String(v)
-            }
-            "timestamp_format" => {
-                if chrono::format::StrftimeItems::new(&v)
-                    .any(|i| matches!(i, chrono::format::Item::Error))
-                {
-                    bail!("\"timestamp_format\" is not a valid chrono format string");
-                }
-                Value::String(v)
-            }
-            "cursors" => {
-                validate_cursors_dir(&v)?;
-                Value::String(v)
-            }
-            _ => Value::String(v),
-        };
+        let k = k.trim();
+        let value = setting(k, v)?;
         map.insert(k.to_string(), value);
     }
     for k in unsets {

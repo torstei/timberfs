@@ -1,8 +1,8 @@
 //! timberfs as a library: the store, the read path, and the entry
 //! machinery shared by the `timberfs` and `timbergrep` binaries. The
 //! binaries stay thin; the transport between them is the record stream
-//! (timberfs-records(5)), not this crate — linking it is code sharing,
-//! not the interface.
+//! (timberfs-records(5)), not this crate. A program of its own that writes
+//! stores links [`writer`].
 
 pub mod append;
 pub mod bark;
@@ -47,3 +47,4 @@ pub mod sink;
 pub mod store;
 pub mod store_json;
 pub mod tally;
+pub mod writer;
