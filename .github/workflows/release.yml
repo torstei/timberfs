@@ -10,9 +10,19 @@ name: Release
 # for MAIN's run, not the pull request's.
 #
 # crates.io publishing uses Trusted Publishing (OIDC) — no stored secret.
-# One-time setup on crates.io: the timberfs crate -> Settings -> Trusted
-# Publishing -> GitHub, repository torstei/timberfs, workflow release.yml.
-# Until that's configured, the publish step skips with a note.
+# It publishes two crates, timberfs-core and then timberfs, which depends
+# on it. One-time setup on crates.io, for EACH of the two: the crate ->
+# Settings -> Trusted Publishing -> GitHub, repository torstei/timberfs,
+# workflow release.yml. With neither configured, the publish step skips
+# with a note. With only one, it fails, and the apt repository, which
+# waits for this job, is not rebuilt.
+#
+# A crate has no settings page until it has been published once, so a new
+# one is first published by hand, from a checkout of main, at the
+# placeholder version, which no tag will ever claim:
+#   cargo login                  # a token allowed to publish new crates
+#   cargo publish -p timberfs-core
+#   cargo logout                 # and revoke the token
 #
 # The .deb is attached twice: with its versioned name, and as the stable
 # `timberfs_amd64.deb` so
