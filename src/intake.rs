@@ -94,19 +94,19 @@ impl<X> Intake<X> {
 
     pub fn flush_all(&mut self) {
         for s in self.stores.values_mut() {
-            s.flush_all();
+            crate::store::report(s.flush_all());
         }
     }
 
     pub fn flush_aged(&mut self) {
         for s in self.stores.values_mut() {
-            s.flush_aged();
+            crate::store::report(s.flush_aged());
         }
     }
 
     pub fn sap_sync_all(&mut self) {
         for s in self.stores.values_mut() {
-            s.sap_sync_all();
+            crate::store::report(s.sap_sync_all());
         }
     }
 
@@ -116,7 +116,7 @@ impl<X> Intake<X> {
     /// senders' connections.
     pub fn sync_wal_declaration(&mut self, name: &str) {
         if let Some(s) = self.stores.get_mut(name) {
-            s.sync_wal_declarations();
+            crate::store::report(s.sync_wal_declarations());
         }
     }
 

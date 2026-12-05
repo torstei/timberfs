@@ -43,7 +43,7 @@ pub fn load(dir: &Path, name: &str) -> Option<Map<String, Value>> {
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(map)) => Some(map),
         _ => {
-            eprintln!(
+            crate::warning!(
                 "timberfs: warning: {} is not a JSON object; ignoring it",
                 format::bark_path(dir, name).display()
             );
@@ -777,7 +777,7 @@ fn warn_declaration_drift(dir: &Path, name: &str, declared: &Map<String, Value>)
         })
         .collect();
     if !drift.is_empty() {
-        eprintln!(
+        crate::warning!(
             "timberfs: warning: {name} already exists and {} — left as it is \
              (timberfs set to change it)",
             drift.join(", ")
@@ -820,7 +820,7 @@ fn validate_cursors_dir(v: &str) -> anyhow::Result<()> {
         bail!("\"cursors\" must be an absolute path (it is read by daemons, from any cwd)");
     }
     if !path.is_dir() {
-        eprintln!(
+        crate::warning!(
             "timberfs: warning: {v} is not a directory (yet) — nothing will be \
              found there until it exists"
         );

@@ -221,11 +221,11 @@ pub fn cmd_records_sink(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                st.lock().unwrap().flush_aged();
-                st.lock().unwrap().sap_sync_all();
+                crate::store::report(st.lock().unwrap().flush_aged());
+                crate::store::report(st.lock().unwrap().sap_sync_all());
                 let policy = live.refresh();
                 if live.reparsed {
-                    st.lock().unwrap().sync_wal_declarations();
+                    crate::store::report(st.lock().unwrap().sync_wal_declarations());
                 }
                 if policy.is_some() {
                     let fields = live.fields.clone();
