@@ -4501,8 +4501,11 @@ file_intake_set_follows_several_files() {
     local d=/var/log/vmfileset e=/etc/timberfs/file.d
     rm -rf "$d" /var/log/timberfs/fsmain /var/log/timberfs/fsreject /var/log/timberfs/fspanic
     mkdir -p "$d" "$e"
-    printf '2026-09-06T10:00:00Z main one\n' > $d/mainlog
-    printf '2026-09-06T10:00:01Z reject one\n' > $d/rejectlog
+    # Stamped now: a fixed date ages past the retention declared below.
+    local now
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '%s main one\n' "$now" > $d/mainlog
+    printf '%s reject one\n' "$now" > $d/rejectlog
     # paniclog deliberately absent: a rare log that does not exist yet must
     # not stop the set, and must be picked up when it appears.
 
@@ -4542,8 +4545,8 @@ CONF
     procs=$(pgrep -fc 'timberfs file-intake vmexim') || true
     [ "$procs" = 1 ] || { echo "expected 1 process, got $procs" >&2; return 1; }
 
-    printf '2026-09-06T10:00:02Z main two\n' >> $d/mainlog
-    printf '2026-09-06T10:00:03Z PANIC now\n' > $d/paniclog     # appears late
+    printf '%s main two\n' "$now" >> $d/mainlog
+    printf '%s PANIC now\n' "$now" > $d/paniclog     # appears late
     sleep 6
     timberfs query /var/log/timberfs/fsmain/fsmain.log 2>/dev/null \
         | grep -q 'main two' || { timberfs query /var/log/timberfs/fsmain/fsmain.log; return 1; }
