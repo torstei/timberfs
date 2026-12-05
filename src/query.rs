@@ -214,11 +214,11 @@ pub fn open_source(input: &Path) -> anyhow::Result<SourceHandle> {
         });
     }
     let (dir, base) = resolve_backing(input)?;
-    // Best-effort: a collapse that started but never finished (a writer
+    // Best-effort: a head cut that started but never finished (a writer
     // crash) leaves a `.trim` marker; reconcile it before reading so we
     // never see a half-landed cut. A read-only caller without write
     // access to the directory just leaves it for the next writer.
-    let _ = crate::store::reconcile_trim(&dir, &base);
+    let _ = crate::store::reconcile_trim_if_idle(&dir, &base);
     let rings = format::rings_path(&dir, &base);
     if !rings.exists() {
         bail!(
