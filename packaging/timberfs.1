@@ -2520,7 +2520,7 @@ If one tail ends \(em an error, or a panic, which would otherwise die alone
 and silently while the unit stayed green \(em the set stops and exits
 non-zero naming that source, and systemd restarts all of them. That is
 affordable because each store is its own tail's checkpoint: a restart
-re-syncs against the store's own lines and can neither lose nor duplicate,
+finds where the store ends in its source and can neither lose nor duplicate,
 with no position file to go stale. Prefer ONE SET PER SYSTEM for the same
 reason, and because the intake must be able to read every source it names.
 An everything-on-this-host set works and is simply a longer list.

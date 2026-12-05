@@ -2,6 +2,11 @@
 //! intakes, the mount or the CLI. A program that writes stores starts at
 //! [`writer`].
 
+/// Compiles the README's example with the doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 pub mod bark;
 pub mod cursor;
 pub mod format;

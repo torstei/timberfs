@@ -802,6 +802,10 @@ sudo apt install ./timberfs_amd64.deb
 
 Or from crates.io with a Rust toolchain: `cargo install timberfs`.
 
+A Rust program that writes stores itself, many of them from one process, can
+link [`timberfs-core`](timberfs-core/README.md) instead of running one
+`timberfs append` per store.
+
 ### Ubuntu 18.04
 
 One release below that floor gets its own package, `timberfs-bionic`, from
