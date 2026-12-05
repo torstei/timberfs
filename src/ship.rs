@@ -24,66 +24,16 @@ use serde_json::{Map, Value};
 
 use crate::cursor::Positions;
 use crate::records::{EntryRec, Reader, Rec};
+pub use crate::registry::FollowFrom;
 use crate::select::Selector;
 
 /// A store in a selection: its identity, where it is, and its labels.
 pub type Store = (String, PathBuf, Map<String, Value>);
 
-/// Where a store this follower has never read is picked up.
-///
-/// It decides one thing and only for a store with no recorded position:
-/// once there is one, that is where reading resumes and this has no say.
 /// How far apart two `created` stamps may be and still be one moment.
 /// A manifest and a declaration are both written to whole seconds, so
 /// that is the resolution of the question, not a tuning knob.
 const SLACK: chrono::TimeDelta = chrono::TimeDelta::seconds(1);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FollowFrom {
-    /// The oldest byte the store still holds: everything it has.
-    Begin,
-    /// The next byte written. What an operator means by "start now" —
-    /// and a POSITION rather than a clock, because a clock is what
-    /// broke a tail once already.
-    End,
-    /// `Begin` for a store younger than this follower, `End` for one
-    /// older.
-    ///
-    /// The default, and the reason is the case the other two each get
-    /// wrong. `End` silently skips the seconds between a store's
-    /// creation and the poll that first sees it — which on a host with
-    /// an auto-creating intake can be a short-lived container's ENTIRE
-    /// log. `Begin` floods when an old store is relabelled into the
-    /// selection, dumping a month at the destination. This ships a store
-    /// born under this follower's watch whole, and one that predates it
-    /// from now on.
-    ///
-    /// ⚠ A heuristic, and it says so: a store's `created` is when its
-    /// manifest was first written, so one whose manifest was lost and
-    /// recovered reads as young. The failure is shipping more than
-    /// needed, which is the safe direction.
-    #[default]
-    Discovery,
-}
-
-impl FollowFrom {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            FollowFrom::Begin => "begin",
-            FollowFrom::End => "end",
-            FollowFrom::Discovery => "discovery",
-        }
-    }
-
-    pub fn parse(s: &str) -> anyhow::Result<FollowFrom> {
-        match s {
-            "begin" => Ok(FollowFrom::Begin),
-            "end" => Ok(FollowFrom::End),
-            "discovery" => Ok(FollowFrom::Discovery),
-            other => anyhow::bail!("--follow-from {other:?} is not one of begin, end, discovery"),
-        }
-    }
-}
 
 /// An RFC 3339 stamp as an instant, for comparing two of them.
 fn instant(s: Option<&str>) -> Option<chrono::DateTime<chrono::FixedOffset>> {

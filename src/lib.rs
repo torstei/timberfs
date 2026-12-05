@@ -37,6 +37,7 @@ pub mod query;
 pub mod querydoc;
 pub mod receive;
 pub mod records;
+pub mod registry;
 pub mod rotate;
 pub mod sap;
 pub mod select;
