@@ -24,23 +24,9 @@ use std::path::PathBuf;
 use anyhow::{bail, Context};
 
 use crate::format;
+pub use crate::format::human_bytes;
 use crate::query::{fmt_ms, resolve_backing};
 use crate::store::{self, Config, RotateStats, Store};
-
-pub fn human_bytes(n: u64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
-}
 
 fn setxattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let cpath = CString::new(path.as_os_str().as_bytes())
