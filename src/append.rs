@@ -244,6 +244,7 @@ pub fn run_retention(
         }
         Ok(None) => {}
         Err(e) => {
+            store::exit_if_broken(&e);
             eprintln!("timberfs: {name}: retention failed: {e}");
         }
     }

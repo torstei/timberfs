@@ -416,7 +416,36 @@ fn manifest_store_id(dir: &Path, name: &str) -> Option<[u8; 16]> {
     format::uuid_bytes(bark.get("id")?.as_str()?)
 }
 
+/// The error of a store that must be reopened before it is used again.
+/// Other stores in the process are unaffected.
+#[derive(Debug)]
+struct Broken(String);
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// Whether the store this came from has to be reopened.
+pub fn is_broken(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Broken>())
+}
+
+/// For a process whose supervisor restarts it: the restart is the reopen.
+pub fn exit_if_broken(e: &io::Error) {
+    if is_broken(e) {
+        crate::warning!("{e}; exiting");
+        std::process::exit(1);
+    }
+}
+
 pub struct FileStore {
+    /// Set when a head cut changed the files and then failed, leaving the
+    /// offsets held here possibly wrong. Only a reopen clears it.
+    broken: bool,
     dir: PathBuf,
     name: String,
     trunk: File,
@@ -711,6 +740,7 @@ impl FileStore {
         // elapsed time is a property of this process's uptime.
         let buffer_opened_ms = (!buffer.is_empty()).then(now_ms);
         Ok(FileStore {
+            broken: false,
             dir: dir.to_path_buf(),
             name: name.to_string(),
             trunk,
@@ -748,6 +778,24 @@ impl FileStore {
         self.tape_start() + self.size()
     }
 
+    fn check_usable(&self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(Broken(format!(
+                "timberfs: {}: unusable until reopened, after a failed head cut",
+                self.name
+            ))));
+        }
+        Ok(())
+    }
+
+    fn break_with(&mut self, what: &str, e: io::Error) -> io::Error {
+        self.broken = true;
+        io::Error::new(
+            e.kind(),
+            Broken(format!("timberfs: {}: {what} ({e})", self.name)),
+        )
+    }
+
     pub fn append(&mut self, data: &[u8], cfg: &Config) -> io::Result<()> {
         self.append_stamped(data, now_ms(), cfg)
     }
@@ -770,6 +818,7 @@ impl FileStore {
         last_ms: u64,
         cfg: &Config,
     ) -> io::Result<()> {
+        self.check_usable()?;
         if self.buffer.is_empty() {
             self.buffer_first_ms = Some(first_ms);
             self.buffer_last_ms = last_ms;
@@ -807,6 +856,7 @@ impl FileStore {
     /// Make everything appended since stage() visible: write the held
     /// ring records (data-first ordering, as ever), then sync both files.
     pub fn commit_stage(&mut self, cfg: &Config) -> io::Result<()> {
+        self.check_usable()?;
         self.flush_chunk(cfg)?;
         let Some(b) = self.staged.take() else {
             return Ok(());
@@ -823,6 +873,7 @@ impl FileStore {
     /// Roll back to the stage() baseline: truncate the trunk, forget the
     /// held records. Readers never saw any of it.
     pub fn abort_stage(&mut self) -> io::Result<()> {
+        self.check_usable()?;
         let Some(b) = self.staged.take() else {
             return Ok(());
         };
@@ -849,6 +900,7 @@ impl FileStore {
     /// segment, so a segment's lifetime spans exactly one chunk cycle and
     /// its eventual flush lands its frame at exactly its `base`.
     pub fn flush_chunk(&mut self, cfg: &Config) -> io::Result<()> {
+        self.check_usable()?;
         if self.buffer.is_empty() {
             return Ok(());
         }
@@ -930,6 +982,7 @@ impl FileStore {
     }
 
     pub fn read(&mut self, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+        self.check_usable()?;
         let end = offset.saturating_add(size as u64).min(self.size());
         if offset >= end {
             return Ok(Vec::new());
@@ -997,6 +1050,7 @@ impl FileStore {
     }
 
     pub fn sap_sync(&mut self) -> io::Result<()> {
+        self.check_usable()?;
         if self.staged.is_some() {
             return Ok(());
         }
@@ -1018,6 +1072,7 @@ impl FileStore {
     /// only the tail of. Turning it off keeps the buffer and drops the
     /// file — what is buffered is still flushed as usual.
     pub fn sync_wal_declaration(&mut self, declared: bool, cfg: &Config) -> io::Result<bool> {
+        self.check_usable()?;
         if self.staged.is_some() || declared == self.wal.is_some() {
             return Ok(false);
         }
@@ -1040,6 +1095,7 @@ impl FileStore {
     /// line in front of `query --follow` in a poll interval rather than
     /// in a flush age.
     pub fn sap_flush(&mut self) -> io::Result<()> {
+        self.check_usable()?;
         if self.staged.is_some() {
             return Ok(());
         }
@@ -1125,6 +1181,7 @@ impl FileStore {
         seq: Option<u64>,
         cfg: &Config,
     ) -> io::Result<()> {
+        self.check_usable()?;
         self.flush_chunk(cfg)?;
         if let Some(last_ms) = self.last_write_ms() {
             if last_ms > first_write_ms {
@@ -1189,6 +1246,7 @@ impl FileStore {
         records: &[ChunkRecord],
         cfg: &Config,
     ) -> io::Result<()> {
+        self.check_usable()?;
         if records.is_empty() {
             return Ok(());
         }
@@ -1274,6 +1332,7 @@ impl FileStore {
     }
 
     fn remove_head(&mut self, k: usize, dir: &Path, name: &str) -> io::Result<()> {
+        self.check_usable()?;
         if k == 0 {
             return Ok(());
         }
@@ -1331,7 +1390,9 @@ impl FileStore {
         let seq0 = read_seq(dir, name);
         let _ = write_seq(dir, name, seq0 + 1);
         fs::rename(&trunk_tmp, &trunk_p)?;
-        fs::rename(&rings_tmp, &rings_p)?;
+        // From here the files have changed under the offsets held in memory.
+        fs::rename(&rings_tmp, &rings_p)
+            .map_err(|e| self.break_with("committing the rebased index failed", e))?;
         if let Err(e) = crate::grain::rebase_head(dir, name, k) {
             crate::warning!(
                 "timberfs: {name}: rebasing the token index after a head-drop failed \
@@ -1340,8 +1401,16 @@ impl FileStore {
             let _ = fs::remove_file(format::grain_path(dir, name));
         }
         let _ = write_seq(dir, name, seq0 + 2);
-        self.trunk = OpenOptions::new().read(true).write(true).open(&trunk_p)?;
-        self.rings = OpenOptions::new().read(true).write(true).open(&rings_p)?;
+        self.trunk = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&trunk_p)
+            .map_err(|e| self.break_with("reopening the trunk failed", e))?;
+        self.rings = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&rings_p)
+            .map_err(|e| self.break_with("reopening the rebased index failed", e))?;
         self.chunks.drain(..k);
         for c in &mut self.chunks {
             c.uncomp_start -= uncomp_cut;
@@ -1374,6 +1443,7 @@ impl FileStore {
     /// caller can fall back to `remove_head`; `Ok(true)` once the cut has
     /// landed and in-memory state is rebased to match.
     fn collapse_head(&mut self, k: usize, dir: &Path, name: &str) -> io::Result<bool> {
+        self.check_usable()?;
         if k == 0 {
             return Ok(true);
         }
@@ -1457,30 +1527,22 @@ impl FileStore {
         }
 
         // The fallocate has committed the cut to the trunk — there is no
-        // going back. From here the store MUST end consistent, or a still-
-        // running writer would append at a stale offset and corrupt it. The
-        // stamp and the seqlock reset don't touch in-memory offsets (a
-        // missing stamp only degrades `zstd -dc` until the next reindex; an
-        // unreset seqlock only makes readers retry), so those are
-        // best-effort. The index rename and reopen DO define the offset
-        // space, so a failure there is fatal: exit before the maintenance
-        // thread can append onto a divergent store — the .trim marker makes
-        // the next startup reconcile the landed cut (mirrors the
-        // binary-upgrade exit in the same thread).
+        // going back. The stamp and the seqlock reset don't touch in-memory
+        // offsets (a missing stamp only degrades `zstd -dc` until the next
+        // reindex; an unreset seqlock only makes readers retry), so those
+        // are best-effort. The index rename and reopen DO define the offset
+        // space, so a failure there breaks this store: nothing may be
+        // written at a stale offset, and the .trim marker makes the next
+        // open reconcile the landed cut.
         if let Err(e) = stamp_skippable_frame(&self.trunk, sliver) {
             crate::warning!(
                 "timberfs: {name}: skippable-frame stamp failed after collapse ({e}); \
                  `zstd -dc` recovery needs a `timberfs reindex` until then"
             );
         }
-        if let Err(e) = fs::rename(&rings_tmp, &rings_p) {
-            crate::warning!(
-                "timberfs: {name}: FATAL: collapse landed but committing the rebased \
-                 index failed ({e}); exiting so no write lands at a stale offset — \
-                 the .trim marker reconciles it on restart"
-            );
-            std::process::exit(1);
-        }
+        fs::rename(&rings_tmp, &rings_p).map_err(|e| {
+            self.break_with("collapse landed but committing the rebased index failed", e)
+        })?;
         // The grain is positional, so the rebased rings just renumbered
         // every filter: drop its first k records to match. INSIDE the odd
         // seqlock window, with the rings rename above — the two must never
@@ -1508,17 +1570,13 @@ impl FileStore {
         }
         let _ = fs::remove_file(&trim_p);
 
-        self.rings = match OpenOptions::new().read(true).write(true).open(&rings_p) {
-            Ok(f) => f,
-            Err(e) => {
-                crate::warning!(
-                    "timberfs: {name}: FATAL: collapse landed but reopening the rebased \
-                     index failed ({e}); exiting so no write lands at a stale offset — \
-                     the .trim marker reconciles it on restart"
-                );
-                std::process::exit(1);
-            }
-        };
+        self.rings = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&rings_p)
+            .map_err(|e| {
+                self.break_with("collapse landed but reopening the rebased index failed", e)
+            })?;
         self.chunks.drain(..k);
         for c in &mut self.chunks {
             c.uncomp_start -= uncomp_cut;
@@ -1880,6 +1938,7 @@ impl Store {
             .files
             .get_mut(name)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        f.check_usable()?;
         if f.chunks.is_empty() {
             return Ok(None);
         }
@@ -3348,6 +3407,27 @@ mod tests {
         // gets this store's next number. Otherwise a fan-in would produce a
         // sequence that is neither dense nor monotone.
         assert_eq!(dst.chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn a_head_cut_that_fails_halfway_leaves_the_store_refusing_use() {
+        let dir = TempDir::new();
+        let cfg = test_cfg();
+        let mut f = FileStore::open(dir.path(), "app", &cfg).unwrap();
+        for line in [&b"one\n"[..], b"two\n"] {
+            f.append(line, &cfg).unwrap();
+            f.flush_chunk(&cfg).unwrap();
+        }
+        // A directory where the index goes: the trunk is replaced, and
+        // renaming the index over it fails.
+        let rings = format::rings_path(dir.path(), "app");
+        fs::remove_file(&rings).unwrap();
+        fs::create_dir_all(rings.join("in-the-way")).unwrap();
+
+        assert!(is_broken(&f.remove_head(1, dir.path(), "app").unwrap_err()));
+        assert!(is_broken(&f.append(b"three\n", &cfg).unwrap_err()));
+        assert!(is_broken(&f.flush_chunk(&cfg).unwrap_err()));
+        assert!(is_broken(&f.read(0, 4).unwrap_err()));
     }
 
     #[test]
