@@ -1632,7 +1632,7 @@ pub struct FileError {
 }
 
 impl FileError {
-    fn new(name: &str, context: &'static str, error: io::Error) -> FileError {
+    pub(crate) fn new(name: &str, context: &'static str, error: io::Error) -> FileError {
         FileError {
             name: name.to_string(),
             context,
