@@ -76,5 +76,5 @@ DECLARE=index=true retain=90d
 # Keep the producer's own logrotate — the plain file is no longer the archive,
 # so it only has to outlive this follower's downtime. On a busy site rotating
 # HOURLY (logrotate supports it, and cron.hourly or a systemd timer will run
-# it) is worth doing: it bounds both the plain file's size and the scan a
-# follower does at startup to re-sync against the store.
+# it) is worth doing: it bounds both the plain file's size and the pass a
+# follower makes over it at startup when the store's offsets no longer line up.

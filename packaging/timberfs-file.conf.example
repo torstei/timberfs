@@ -89,5 +89,5 @@ FLUSH_AGE=2s
 #
 # Keep the producer's own logrotate: the plain file is no longer the archive,
 # so it only has to outlive this intake's downtime. On a busy site rotating
-# HOURLY is worth doing — it bounds both the plain file's size and the scan
-# each tail does at startup to re-sync against its store.
+# HOURLY is worth doing — it bounds both the plain file's size and the pass
+# a tail makes over it at startup when its store's offsets no longer line up.

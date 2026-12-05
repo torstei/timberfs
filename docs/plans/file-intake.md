@@ -70,8 +70,8 @@ The follower side keeps `/var/lib/timberfs/followers/<name>/` with a
 that **another subsystem reads** — `retain_unconsumed` takes the retention
 floor from it. A file intake has no equivalent, by construction:
 
-> a restart re-syncs against the store's own lines rather than a position
-> file, and can neither lose nor duplicate
+> a restart finds where the store ends in the file rather than keeping a
+> position file, and can neither lose nor duplicate
 
 The tail's checkpoint is the store it writes. There is no position to keep,
 nothing else to read one, and so nothing for a registry to hold. Adding one
@@ -100,7 +100,7 @@ It is two smaller things, and the honest ones:
   ~30 MB, which is not.
 
 What makes one process *safe* is the same property that removes the
-registry: a tail that dies re-syncs against its store's own lines. If the
+registry: a tail that dies finds its place again from its own store. If the
 process dies, every store in the set stops — and `Restart=always` brings it
 back to a few seconds of lag in each, not a gap and not a duplicate. Say
 this out loud, because it is the whole of the risk assessment and it is not
