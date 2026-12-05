@@ -455,7 +455,22 @@ collapse_crash_kill_resilience() {
         dump_state final >&2
         return 1
     }
-    zsum=$(set -o pipefail; zstd -dc "$d/churn.log.trunk" | md5sum) || {
+    # A kill between writing a frame and writing its index record leaves
+    # bytes past the index, which query ignores and zstd would decode. So
+    # compare a copy cut where the index ends.
+    local cut=$d/indexed.trunk
+    cp "$d/churn.log.trunk" "$cut" && python3 -c '
+import os, struct, sys
+rings = open(sys.argv[1], "rb").read()
+records = (len(rings) - 64) // 56
+start, length = struct.unpack_from("<QQ", rings, 64 + 56 * (records - 1) + 16)
+os.truncate(sys.argv[2], start + length)
+' "$d/churn.log.rings" "$cut" || {
+        echo "cutting the trunk at the end of its index failed" >&2
+        dump_state final >&2
+        return 1
+    }
+    zsum=$(set -o pipefail; zstd -dc "$cut" | md5sum) || {
         echo "stock zstd -dc failed on the post-kill trunk" >&2
         dump_state final >&2
         return 1
@@ -470,6 +485,8 @@ collapse_crash_kill_resilience() {
         dump_state final >&2
         return 1
     fi
+
+    rm -f "$cut"
 
     # A fresh appender resumes and its marker is the last entry. Lead it with a
     # newline: a kill -9 can leave the committed trunk ending mid-line (chunks
