@@ -68,6 +68,11 @@ jobs:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
         run: echo "$APT_SIGNING_KEY" | gpg --batch --import
 
+      - name: Install apt-ftparchive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apt-utils
+
       - name: Generate and sign the repository metadata
         run: |
           cd site
