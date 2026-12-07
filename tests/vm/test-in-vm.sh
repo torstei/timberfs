@@ -1024,7 +1024,7 @@ store_has() {
     return 1
 }
 
-socket_intake_setup() {
+fifo_intake_setup() {
     # /run/timberfs comes from the shipped tmpfiles.d at boot; the package
     # was installed after boot here, so apply it now (the documented
     # before-a-reboot step).
@@ -1047,7 +1047,7 @@ EOF
     test -p "$LOGPIPE"
 }
 
-socket_intake_receives() {
+fifo_intake_receives() {
     printf '2026-06-05T09:00:00 INFO socket alpha\n2026-06-05T09:00:01 INFO socket beta\n' \
         | records > "$LOGPIPE"
     # first write socket-activates the service; the age timer makes it durable
@@ -1056,7 +1056,7 @@ socket_intake_receives() {
     systemctl --quiet is-active "timberfs-log@$LOGINST.service"
 }
 
-socket_intake_survives_restart() {
+fifo_intake_survives_restart() {
     # A long-lived producer holds the FIFO open; bounce the service under
     # it. systemd keeps the read end (O_RDWR), so the write straddling the
     # restart must NOT get EPIPE, and both entries must land.
@@ -1075,7 +1075,7 @@ socket_intake_survives_restart() {
     timberfs query "$LOGSTORE" | grep -q "before restart"
 }
 
-socket_intake_index_maintained() {
+fifo_intake_index_maintained() {
     # The store was created --index; the streaming sink keeps the grain
     # current while live (not just declared-but-empty), so a --has query
     # is index-accelerated rather than a full scan.
@@ -1088,7 +1088,7 @@ socket_intake_index_maintained() {
         && [ "$(timber-filter --has restart "$LOGSTORE" -c 2>/dev/null)" -ge 1 ]
 }
 
-socket_intake_wal_declared_and_working() {
+fifo_intake_wal_declared_and_working() {
     # The store was pre-created with --wal: the streaming sink (append
     # --records, same maintenance loop as a plain appender) must maintain
     # a live .sap and report it declared, while intake keeps working
@@ -1119,18 +1119,18 @@ socket_intake_wal_declared_and_working() {
     store_has "socket wal check"
 }
 
-socket_intake_stop_removes_fifo() {
+fifo_intake_stop_removes_fifo() {
     systemctl stop "timberfs-log@$LOGINST.socket"
     # RemoveOnStop=yes drops the FIFO node from /run
     test ! -e "$LOGPIPE"
 }
 
-run_test "socket intake: tmpfiles + drop-in, socket enabled, FIFO created" socket_intake_setup
-run_test "socket intake: records stream lands in the store" socket_intake_receives
-run_test "socket intake: producer survives a service restart" socket_intake_survives_restart
-run_test "socket intake: declared index maintained while live" socket_intake_index_maintained
-run_test "socket intake: wal declared, .sap live, intake unaffected" socket_intake_wal_declared_and_working
-run_test "socket intake: stop removes the FIFO" socket_intake_stop_removes_fifo
+run_test "FIFO intake: tmpfiles + drop-in, socket enabled, FIFO created" fifo_intake_setup
+run_test "FIFO intake: records stream lands in the store" fifo_intake_receives
+run_test "FIFO intake: producer survives a service restart" fifo_intake_survives_restart
+run_test "FIFO intake: declared index maintained while live" fifo_intake_index_maintained
+run_test "FIFO intake: wal declared, .sap live, intake unaffected" fifo_intake_wal_declared_and_working
+run_test "FIFO intake: stop removes the FIFO" fifo_intake_stop_removes_fifo
 
 # The file follower (import --follow): the route for a producer that cannot
 # be pointed anywhere — it keeps writing its own file and timberfs reads it.
@@ -5212,7 +5212,7 @@ run_test "collapse: retention falls back to remove_head on tmpfs" tmpfs_fallback
 run_test "collapse: tmpfs teardown" tmpfs_fallback_teardown
 
 binary_upgrade_restarts_appender() {
-    # Simulate a package upgrade under a live socket intake: replace the
+    # Simulate a package upgrade under a live FIFO intake: replace the
     # binary with a new inode (dpkg's atomic rename, same filesystem). The
     # --exit-on-upgrade daemon must notice, exit 85, and systemd must
     # restart it on the new binary — seamlessly, since the socket holds the
@@ -5552,6 +5552,150 @@ run_test "tally: --try runs a shipped extractor against a plain file" \
     tally_try_runs_a_shipped_extractor_against_a_file
 run_test "tally: a provisioning creates the store and the follower writes it" \
     tally_provisioning_end_to_end
+
+# Socket intake (socket-intake, timberfs-socket.socket/.service). Every producer runs as its
+# own transient unit (systemd-run), so it is identified the real way: by its
+# credentials and its cgroup.
+SOCK=/run/timberfs/intake.sock
+SOCK_GRANTS=/etc/timberfs/socket.d/unit
+
+socket_intake_setup() {
+    systemd-tmpfiles --create
+    mkdir -p "$SOCK_GRANTS"
+    cat > /usr/local/bin/vm-socksend <<'PYEOF'
+#!/usr/bin/env python3
+# file PATH: send a file. count N PAUSE: send "line I" N times.
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("/run/timberfs/intake.sock")
+if sys.argv[1] == "file":
+    s.sendall(open(sys.argv[2], "rb").read())
+else:
+    for i in range(int(sys.argv[2])):
+        s.sendall(b"line %d\n" % i)
+        time.sleep(float(sys.argv[3]))
+s.close()
+PYEOF
+    chmod +x /usr/local/bin/vm-socksend
+    systemctl enable --now timberfs-socket.socket timberfs-socket.service || return 1
+    systemctl --quiet is-active timberfs-socket.service || return 1
+    [ -S "$SOCK" ] || return 1
+    stat -c %a "$SOCK" | grep -qx 666
+}
+
+# ARGS: UNIT, then the producer's arguments. Runs it as UNIT and waits.
+socket_intake_produce() {
+    local unit=$1
+    shift
+    systemd-run --quiet --wait --collect --unit="$unit" /usr/local/bin/vm-socksend "$@"
+}
+
+# ARGS: STORE EXPECTED — wait for the store to read back exactly that.
+socket_intake_wait_for() {
+    local i
+    for i in $(seq 1 40); do
+        [ "$(timberfs query "$1" 2>/dev/null)" = "$2" ] && return 0
+        sleep 0.5
+    done
+    echo "--- $1 holds:"
+    timberfs query "$1" 2>&1
+    echo "--- the intake said:"
+    journalctl -u timberfs-socket.service --no-pager -n 40
+    return 1
+}
+
+socket_intake_a_granted_unit_writes_its_store() {
+    echo FORMAT=text > "$SOCK_GRANTS/vmsock-a.service.conf"
+    printf 'alpha\nbeta\n' > /tmp/sock-a.txt
+    socket_intake_produce vmsock-a file /tmp/sock-a.txt || return 1
+    local store=/var/log/timberfs/vmsock-a/vmsock-a.log
+    socket_intake_wait_for "$store" "$(printf 'alpha\nbeta')" || return 1
+    jq -e '."timberfs.routed_from" == "vmsock-a.service" and (.host | length > 0)' \
+        "$store.bark" >/dev/null || { cat "$store.bark"; return 1; }
+}
+
+socket_intake_an_ungranted_unit_is_refused_once() {
+    printf 'not mine\n' > /tmp/sock-none.txt
+    socket_intake_produce vmsock-none file /tmp/sock-none.txt || true
+    socket_intake_produce vmsock-none file /tmp/sock-none.txt || true
+    sleep 1
+    local said
+    said=$(journalctl -u timberfs-socket.service --no-pager | grep -c 'refusing vmsock-none.service')
+    [ "$said" = 1 ] || { journalctl -u timberfs-socket.service --no-pager -n 40; return 1; }
+    [ ! -e /var/log/timberfs/vmsock-none ]
+}
+
+socket_intake_a_records_stream_lands() {
+    : > "$SOCK_GRANTS/vmsock-rec.service.conf"
+    python3 - <<'PYEOF' || return 1
+out = b"\x1estream-start\x1fv=1\x00"
+for line in (b"one\n", b"two\n"):
+    out += b"\x1eentry\x1flen=%d\x00" % len(line) + line + b"\x00"
+out += b"\x1estream-end\x00"
+open("/tmp/sock-rec.bin", "wb").write(out)
+PYEOF
+    socket_intake_produce vmsock-rec file /tmp/sock-rec.bin || return 1
+    socket_intake_wait_for /var/log/timberfs/vmsock-rec/vmsock-rec.log "$(printf 'one\ntwo')"
+}
+
+socket_intake_a_template_gives_each_instance_its_store() {
+    printf 'STORE_PATH=/var/log/timberfs/vmsock-tpl/%%i.log\nFORMAT=text\n' \
+        > "$SOCK_GRANTS/vmsock-tpl@.service.conf"
+    local i
+    for i in one two; do
+        echo "from $i" > "/tmp/sock-$i.txt"
+        socket_intake_produce "vmsock-tpl@$i" file "/tmp/sock-$i.txt" || return 1
+    done
+    socket_intake_wait_for /var/log/timberfs/vmsock-tpl/one.log "from one" || return 1
+    socket_intake_wait_for /var/log/timberfs/vmsock-tpl/two.log "from two"
+}
+
+socket_intake_a_restart_keeps_the_connection() {
+    echo FORMAT=text > "$SOCK_GRANTS/vmsock-long.service.conf"
+    local n=400
+    # One connection for the whole run, across a restart and a SIGTERM that
+    # Restart=always recovers from. The producer fails on EPIPE, which a
+    # dropped connection gives.
+    systemd-run --quiet --unit=vmsock-long -p RemainAfterExit=yes \
+        /usr/local/bin/vm-socksend count "$n" 0.02 || return 1
+    sleep 1.5
+    systemctl restart timberfs-socket.service || return 1
+    sleep 1.5
+    systemctl kill -s SIGTERM timberfs-socket.service || return 1
+    local i
+    for i in $(seq 1 60); do
+        [ "$(systemctl show -p SubState --value vmsock-long)" = exited ] && break
+        sleep 0.5
+    done
+    local status
+    status=$(systemctl show -p ExecMainStatus --value vmsock-long)
+    systemctl stop vmsock-long
+    [ "$status" = 0 ] || { echo "the producer exited $status"; journalctl -u vmsock-long --no-pager; return 1; }
+    local store=/var/log/timberfs/vmsock-long/vmsock-long.log
+    socket_intake_wait_for "$store" "$(seq 0 $((n - 1)) | sed 's/^/line /')" || return 1
+    journalctl -u timberfs-socket.service --no-pager | grep -q 'resuming 1 connection'
+}
+
+socket_intake_an_unmodified_service_logs_through_stdout() {
+    echo FORMAT=text > "$SOCK_GRANTS/vmsock-stdout.service.conf"
+    # The service stays up a moment, as one that logs does: a peer that has
+    # exited before it is accepted cannot be identified, which is not what
+    # this asks. What it asks is whether systemd connects from the service's
+    # own cgroup; if not, the refusal names the manager's.
+    systemd-run --quiet --wait --collect --unit=vmsock-stdout \
+        -p StandardOutput=file:"$SOCK" /bin/sh -c 'echo from stdout; echo second line; sleep 2' \
+        || { journalctl -u vmsock-stdout --no-pager; return 1; }
+    socket_intake_wait_for /var/log/timberfs/vmsock-stdout/vmsock-stdout.log \
+        "$(printf 'from stdout\nsecond line')"
+}
+
+run_test "socket-intake: socket and service enabled, world-connectable" socket_intake_setup
+run_test "socket-intake: a granted unit writes its own store" socket_intake_a_granted_unit_writes_its_store
+run_test "socket-intake: a unit without a grant is refused, logged once" socket_intake_an_ungranted_unit_is_refused_once
+run_test "socket-intake: a records stream lands entry by entry" socket_intake_a_records_stream_lands
+run_test "socket-intake: a template grant gives each instance its store" socket_intake_a_template_gives_each_instance_its_store
+run_test "socket-intake: restarts keep the connection, nothing lost" socket_intake_a_restart_keeps_the_connection
+run_test "socket-intake: StandardOutput=file: is identified as the service" socket_intake_an_unmodified_service_logs_through_stdout
 
 run_test "upgrade: appender self-exits, systemd restarts it on the new binary" binary_upgrade_restarts_appender
 run_test "upgrade: mount self-exits, remounts on the new binary" binary_upgrade_restarts_mount

@@ -5,7 +5,9 @@
 # /etc/timberfs/socket.d/unit/<unit>.conf grants it. Shared defaults are in
 # /etc/timberfs/socket.conf. See `man timberfs`, socket-intake.
 #
-# This is socket-activated: enable the .socket, not this unit.
+# Enable it with the .socket, so it is running before producers connect:
+#
+#   systemctl enable --now timberfs-socket.socket timberfs-socket.service
 
 [Unit]
 Description=timberfs socket intake
@@ -41,4 +43,8 @@ RestartSec=1
 SuccessExitStatus=85
 RestartForceExitStatus=85
 
-# No [Install] section: this is socket-activated. Enable the .socket.
+# Started at boot rather than by the first connection: a peer is identified
+# by its cgroup, which is gone once it has exited, so a producer that
+# connects, writes and exits before the service is up cannot be identified.
+[Install]
+WantedBy=multi-user.target

@@ -220,7 +220,7 @@ to the store of the systemd unit that made it. Granting a service is one file,
 which its package can ship:
 
 ```sh
-systemctl enable --now timberfs-socket.socket
+systemctl enable --now timberfs-socket.socket timberfs-socket.service
 
 # /etc/timberfs/socket.d/unit/nginx.service.conf
 FORMAT=text

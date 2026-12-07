@@ -121,7 +121,7 @@ grants it. An unmodified service needs only `StandardOutput=file:` pointing at
 the socket:
 
 ```sh
-systemctl enable --now timberfs-socket.socket
+systemctl enable --now timberfs-socket.socket timberfs-socket.service
 echo FORMAT=text > /etc/timberfs/socket.d/unit/myapp.service.conf
 ```
 
@@ -176,7 +176,7 @@ lands in its own store — pre-created by the operator, or minted on
 first sight with `--auto-create` (the Docker-host mode); a `chunk` id is
 acked only once durable in the
 `.sap` write-ahead sidecar (acks at fsync rate, chunks stay full-size)
-(at-least-once, like the socket intake above):
+(at-least-once, like the FIFO intake above):
 
 ```sh
 timberfs forward-intake --forest default &

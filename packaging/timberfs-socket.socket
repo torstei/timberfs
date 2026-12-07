@@ -5,7 +5,12 @@
 # unit and /etc/timberfs/socket.d/unit/<unit>.conf, not by this socket's
 # mode — so it is world-connectable, and a unit without a grant is refused.
 #
-#   systemctl enable --now timberfs-socket.socket
+#   systemctl enable --now timberfs-socket.socket timberfs-socket.service
+#
+# Enable the service too, so it is running before producers connect. A
+# connection is identified by reading its process's cgroup, which is gone
+# once that process has exited; a producer that writes and exits before the
+# first connection has started the service would be refused.
 #
 # Then point a producer at /run/timberfs/intake.sock, or send an unmodified
 # service's stdout there with StandardOutput=file:/run/timberfs/intake.sock.

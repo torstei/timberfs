@@ -2696,11 +2696,17 @@ Exit 85 when this binary is replaced on disk, after saving each connection's
 state and flushing every store, so a supervised run re-execs into the new
 one.
 .PP
-⚠ On a kernel before 6.5 (no
+⚠ A peer is identified by its cgroup, which is gone once it has exited. A
+producer that connects, writes and exits before its connection is accepted
+is refused, and what it wrote is dropped. That is why
+.B timberfs\-socket.service
+is enabled to start at boot, not left for the first connection to start: a
+producer that would start it is gone by the time it runs. A producer that
+exits within moments of connecting can still lose that race; a service
+logging for its lifetime does not. On a kernel before 6.5 (no
 .BR SO_PEERPIDFD )
 a peer that exits between connecting and being accepted, and whose pid is
-reused at once, could be read as the new process. A peer that has exited by
-the time it is accepted is refused.
+reused at once, could be read as the new process.
 .SS incus\-intake
 .B timberfs incus\-intake
 .BI \-\-forest " NAME"
@@ -4136,7 +4142,7 @@ safer default, at the cost of the plain file continuing to exist.
 .B timberfs\-socket.socket
 and
 .B timberfs\-socket.service
-run
+(enable both) run
 .B socket\-intake
 on
 .IR /run/timberfs/intake.sock :

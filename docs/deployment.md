@@ -289,7 +289,7 @@ replaces a `timberfs-log@` pair per producer (a FIFO, a process and a
 `SocketGroup=` drop-in each) with one file per producer.
 
 ```sh
-systemctl enable --now timberfs-socket.socket
+systemctl enable --now timberfs-socket.socket timberfs-socket.service
 touch /etc/timberfs/socket.d/unit/checkout.service.conf   # checkout may write `checkout`
 ```
 
@@ -304,6 +304,13 @@ unit's store. It is the unit, not the uid, because many units share `root` or
 `www-data`. The unit is resolved once per connection; a connection does not
 follow its process into another cgroup. A peer that cannot be identified is
 refused, never guessed at, and so is one outside any service unit.
+
+⚠ A cgroup can only be read while its process is alive. A producer that
+connects, writes and exits before its connection is accepted is refused, and
+what it wrote is dropped. That is why the service is enabled to start at boot
+rather than left to the first connection: a producer that started it would be
+gone by the time it ran. A producer that exits within moments of connecting
+can still lose that race; a service that logs for its lifetime does not.
 
 On a kernel with `SO_PEERPIDFD` (6.5 and later) the intake checks the peer is
 still the process that connected after reading its cgroup. On older kernels a
@@ -368,10 +375,10 @@ socket when `StandardOutput=file:` names one:
 StandardOutput=file:/run/timberfs/intake.sock
 ```
 
-with a grant saying `FORMAT=text`. ⚠ This relies on systemd making that
-connection from the service's own cgroup. Check it on the oldest systemd you
-run before relying on it: a refusal naming `init.scope` or `system.slice`
-means the connection came from the manager instead.
+with a grant saying `FORMAT=text`. systemd makes that connection from the
+service's own cgroup, from systemd 237 on, so it is identified as the service.
+A service that exits at once after writing can still lose the race described
+above.
 
 **Restarts.** The `.socket` holds the listening socket, and the `.service`
 hands each accepted connection to systemd's file descriptor store
