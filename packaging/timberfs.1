@@ -110,6 +110,12 @@ timberfs \- append-only, transparently compressed, write-time-indexed filesystem
 .I NAME
 .RI [ options ]
 .br
+.B timberfs socket\-intake
+.RB [ \-\-etc
+.IR DIR ]
+.RB [ \-\-listen
+.IR PATH ]
+.br
 .B timberfs otlp\-intake
 .B \-\-forest
 .I NAME
@@ -2530,6 +2536,171 @@ Measured on a release build, idle: one
 over Exim's three logs is 10.6 MB RSS in 7 threads, against 27.5 MB in
 three processes for the same three
 .BR "import \-\-follow" s.
+.SS socket\-intake
+.B timberfs socket\-intake
+.RB [ \-\-etc
+.IR DIR ]
+.RB [ \-\-listen
+.IR PATH ]
+.RB [ \-\-state
+.IR DIR ]
+.RB [ \-\-exit\-on\-upgrade ]
+.PP
+Receive log streams on ONE unix socket, for every producer on the host, and
+write each connection to the store of the systemd unit that made it. The
+unit is read from the connecting process's cgroup
+.RB ( SO_PEERCRED ,
+then
+.IR /proc/ pid /cgroup ),
+once, when the connection is accepted. It is the first unit below the
+slices, never the last path component: a unit with delegation
+.RB ( user@1000.service ,
+a container) can create child cgroups of any name, and one named
+.B checkout.service
+inside it is still
+.BR user@1000.service .
+A peer that cannot be identified is refused, never guessed at.
+.PP
+.B The grant is a file.
+.IB /etc/timberfs/socket.d/unit/ UNIT .conf
+lets
+.I UNIT
+write; a unit with no file is refused, and the refusal is logged once. An
+instance
+.B foo@bar.service
+with no file of its own uses its template's,
+.BR foo@.service.conf .
+The directory is root's, so a file existing is the access decision the
+FIFO intakes make with
+.BR SocketGroup= ;
+a package can ship the grant for its own service. Grants and
+.I /etc/timberfs/socket.conf
+are read per connection, so an edit needs no restart; a connection already
+open keeps the store it was given.
+.PP
+A grant is
+.IB KEY = VALUE
+lines, every one optional:
+.TP
+.BI STORE= NAME
+The store
+.IB forest / NAME / NAME .log\fR.
+Default: the unit's name without its suffix
+.RB ( nginx.service
+writes
+.BR nginx ).
+.TP
+.BI FOREST= NAME
+The forest
+.B STORE
+and
+.B SELECT
+look in, by the name
+.B timberfs forest list
+shows. Default:
+.BR default .
+.TP
+.BI STORE_PATH= PATH
+The store's full path, instead of
+.B STORE
+and
+.BR FOREST .
+.TP
+.BI SELECT= EXPR
+The ONE existing store in the forest whose labels match
+.I EXPR
+(the selector of
+.BR "list \-\-select" ).
+None, or several, refuses the unit; a selector never creates a store.
+Labels then take part in granting access, so whoever may label the stores
+in that forest is trusted with it.
+.TP
+.BR FORMAT= records | text
+.B records
+is a
+.BR timberfs\-records (5)
+stream, whose entries keep a write window they state;
+.B text
+is lines, each stamped when it arrives. Default:
+.BR records .
+.TP
+.BI DECLARE= KEY=VALUE\fR.\|.\|.
+What a store is CREATED with:
+.BR retain ,
+.BR retain_size ,
+.BR index ,
+.BR wal ,
+or any label. An existing store keeps what it declares. Every store this
+intake creates also declares
+.BR host .
+.PP
+.BR FOREST ,
+.B FORMAT
+and
+.B DECLARE
+may also be set in
+.IR socket.conf ,
+as defaults a grant overrides key by key.
+.BR STORE ,
+.B STORE_PATH
+and
+.B SELECT
+may use
+.BR %i ,
+the unit's instance as systemd escapes it, so one template grant gives each
+instance its own store
+.RB ( STORE_PATH=/var/log/timberfs/worker/%i.log );
+.B %%
+is a literal
+.BR % .
+.PP
+.B One store takes one unit.
+A second unit routed to a store another unit writes is refused, and the
+unit that writes it is recorded in its manifest, so that holds across
+restarts and against any other intake. Keeping two grants from naming one
+store is the operator's job; this is what they see when they get it wrong.
+Several connections from ONE unit (worker processes) share its store and are
+interleaved whole: a record, or a line, at a time.
+.PP
+.B A restart keeps the connections.
+Under
+.B timberfs\-socket.service
+each accepted connection is handed to systemd's file descriptor store
+.RB ( FileDescriptorStoreMax= ,
+systemd 236 or later) and comes back to the next run, with what the
+producer wrote meanwhile still in the socket. A stop or an upgrade leaves
+each connection's half\-read record in
+.B \-\-state
+for the next run. A crash can lose that half\-read record, at most one per
+connection. A full stop, as opposed to a restart, closes the connections.
+.TP
+.BI \-\-etc " DIR"
+Where
+.I socket.conf
+and
+.I socket.d
+live. Default
+.BR /etc/timberfs .
+.TP
+.BI \-\-listen " PATH"
+The socket to bind when not socket\-activated. Under systemd the listening
+socket is passed on fd 3 and this is not needed.
+.TP
+.BI \-\-state " DIR"
+Where a stop leaves half\-read records for the next run, when systemd keeps
+the connections. Default
+.BR /run/timberfs/socket\-intake .
+.TP
+.B \-\-exit\-on\-upgrade
+Exit 85 when this binary is replaced on disk, after saving each connection's
+state and flushing every store, so a supervised run re-execs into the new
+one.
+.PP
+⚠ On a kernel before 6.5 (no
+.BR SO_PEERPIDFD )
+a peer that exits between connecting and being accepted, and whose pid is
+reused at once, could be read as the new process. A peer that has exited by
+the time it is accepted is refused.
 .SS incus\-intake
 .B timberfs incus\-intake
 .BI \-\-forest " NAME"
@@ -3961,6 +4132,28 @@ Nothing in the producer's write path depends on it \(em a follower that
 stalls or dies can only fall behind, where a FIFO this side stops draining
 blocks the producer (and ends the process, for Exim). That makes it the
 safer default, at the cost of the plain file continuing to exist.
+.PP
+.B timberfs\-socket.socket
+and
+.B timberfs\-socket.service
+run
+.B socket\-intake
+on
+.IR /run/timberfs/intake.sock :
+one socket and one process for every producer on the host, each connection
+written to the store its systemd unit is granted in
+.IB /etc/timberfs/socket.d/unit/ unit .conf\fR.
+That replaces a
+.B timberfs\-log@
+pair, and its
+.B SocketGroup=
+drop\-in, per producer. A service whose output is its log needs no change
+but
+.B StandardOutput=file:/run/timberfs/intake.sock
+(and a grant with
+.BR FORMAT=text ).
+The service keeps its connections across a restart in systemd's file
+descriptor store, as the FIFO pairs keep theirs by holding the FIFO open.
 .PP
 A fourth, socket\-activated pair,
 .B timberfs\-forward.socket

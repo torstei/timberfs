@@ -904,6 +904,34 @@ enum Command {
         #[arg(long)]
         exit_on_upgrade: bool,
     },
+    /// Receive log streams on one unix socket, each written to the store
+    /// of the systemd unit that sent it. A unit may write only when
+    /// /etc/timberfs/socket.d/unit/<UNIT>.conf grants it; that file says
+    /// which store and whether the stream is records or text. Shared
+    /// defaults are in /etc/timberfs/socket.conf.
+    #[command(name = "socket-intake")]
+    SocketIntake {
+        /// Where socket.conf and socket.d live
+        #[arg(long, value_name = "DIR", default_value = "/etc/timberfs")]
+        etc: PathBuf,
+        /// The socket to listen on, when not socket-activated (systemd's
+        /// listening socket on fd 3 is used when LISTEN_PID/LISTEN_FDS
+        /// name this process)
+        #[arg(long, value_name = "PATH")]
+        listen: Option<PathBuf>,
+        /// Where a stop leaves each connection's unread bytes for the next
+        /// run, when systemd keeps the connections (its fd store)
+        #[arg(
+            long,
+            value_name = "DIR",
+            default_value = "/run/timberfs/socket-intake"
+        )]
+        state: PathBuf,
+        /// Exit 85 when this binary is replaced on disk, so a supervised
+        /// run re-execs into the new one
+        #[arg(long)]
+        exit_on_upgrade: bool,
+    },
     /// Tap the consoles of incus containers into timberfs, over the local
     /// incus unix socket. The console is the "everything else" channel —
     /// boot output, a crashing JVM's fatal log, whatever a process writes
@@ -1806,6 +1834,17 @@ fn run() -> anyhow::Result<()> {
                 },
             )?
         }
+        Command::SocketIntake {
+            etc,
+            listen,
+            state,
+            exit_on_upgrade,
+        } => timberfs::socket_intake::cmd_socket_intake(&timberfs::socket_intake::RunOpts {
+            etc,
+            listen,
+            state,
+            exit_on_upgrade,
+        })?,
         Command::IncusIntake {
             forest,
             into_dir,

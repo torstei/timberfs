@@ -213,6 +213,33 @@ units to enable and monitor, and three processes (27.5 MB against 10.6 MB for
 the set). The producer is untouched either way — a tail is a reader, so if it
 stalls, dies or is upgraded badly, the worst it can do is fall behind.
 
+## Give every service on a host a log without a unit per service
+
+`timberfs socket-intake` listens on one unix socket and writes each connection
+to the store of the systemd unit that made it. Granting a service is one file,
+which its package can ship:
+
+```sh
+systemctl enable --now timberfs-socket.socket
+
+# /etc/timberfs/socket.d/unit/nginx.service.conf
+FORMAT=text
+DECLARE=retain=90d
+
+# systemctl edit nginx.service
+[Service]
+StandardOutput=file:/run/timberfs/intake.sock
+```
+
+`timberfs query nginx` then reads it. A records-format producer connects to
+the socket itself, and keeps its own timestamps.
+
+*Why not a `timberfs-log@` pair per service:* that is a FIFO, a process and a
+`SocketGroup=` drop-in for every producer. Here it is one process, and the
+grant file is the access decision: the peer is identified by its unit, which it
+cannot change, so a service cannot write another service's store. Restarts
+keep the connections, as the FIFO pairs do.
+
 ## Take container logs without running a logging stack
 
 `timberfs forward-intake` speaks Fluentd Forward v1 — the protocol Docker's

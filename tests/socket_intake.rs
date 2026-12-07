@@ -1,0 +1,312 @@
+//! The socket intake, run as the binary and connected to from this test
+//! process, so the peer is identified the real way: by its credentials and
+//! its cgroup.
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use timberfs::socket_intake::{unit_of_cgroup, Unit};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("tfs-socket-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// The unit this test runs in, or None where it runs in none (a bare
+/// container), which skips the test.
+fn own_unit() -> Option<Unit> {
+    unit_of_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+fn grant(etc: &Path, unit: &str, text: &str) {
+    let dir = etc.join("socket.d").join("unit");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{unit}.conf")), text).unwrap();
+}
+
+struct Intake {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Intake {
+    fn start(etc: &Path, socket: &Path) -> Intake {
+        let child = Command::new(env!("CARGO_BIN_EXE_timberfs"))
+            .args(["socket-intake", "--etc"])
+            .arg(etc)
+            .arg("--listen")
+            .arg(socket)
+            .env("TIMBERFS_FOLLOWERS", etc.join("no-followers"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(socket).is_err() {
+            assert!(Instant::now() < deadline, "the intake never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Intake {
+            child,
+            socket: socket.to_path_buf(),
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        let mut s = UnixStream::connect(&self.socket).unwrap();
+        s.write_all(bytes).unwrap();
+    }
+
+    /// SIGTERM, which flushes every store, and what it said on the way.
+    fn stop(self) -> String {
+        // Let the last connection be read before the stop.
+        std::thread::sleep(Duration::from_millis(300));
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let out = self.child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
+
+fn query(store: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_timberfs"))
+        .arg("query")
+        .arg(store)
+        .env("TIMBERFS_FOLLOWERS", store.with_extension("no-followers"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn a_granted_unit_writes_its_store() {
+    let Some(unit) = own_unit() else {
+        eprintln!("skipped: this test runs in no systemd unit");
+        return;
+    };
+    let dir = Scratch::new("text");
+    let store = dir.0.join("out").join("mine.log");
+    grant(
+        &dir.0,
+        &unit.name,
+        &format!("STORE_PATH={}\nFORMAT=text\n", store.display()),
+    );
+    let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
+    intake.send(b"first\nsecond");
+    intake.send(b"third\n");
+    let said = intake.stop();
+
+    let got = query(&store);
+    let mut lines: Vec<&str> = got.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["first", "second", "third"], "{said}");
+    let bark: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{}.bark", store.display())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bark["timberfs.routed_from"], unit.name.as_str());
+}
+
+#[test]
+fn a_records_stream_lands_entry_by_entry() {
+    let Some(unit) = own_unit() else {
+        eprintln!("skipped: this test runs in no systemd unit");
+        return;
+    };
+    let dir = Scratch::new("records");
+    let store = dir.0.join("out").join("rec.log");
+    grant(
+        &dir.0,
+        &unit.name,
+        &format!("STORE_PATH={}\n", store.display()),
+    );
+    let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
+    let mut stream = b"\x1estream-start\x1fv=1\0".to_vec();
+    for line in ["one\n", "two\n"] {
+        stream.extend(format!("\x1eentry\x1flen={}\0{line}\0", line.len()).as_bytes());
+    }
+    stream.extend(b"\x1estream-end\0");
+    intake.send(&stream);
+    let said = intake.stop();
+    assert_eq!(query(&store), "one\ntwo\n", "{said}");
+}
+
+#[test]
+fn a_unit_without_a_grant_is_refused_once() {
+    if own_unit().is_none() {
+        eprintln!("skipped: this test runs in no systemd unit");
+        return;
+    }
+    let dir = Scratch::new("refused");
+    grant(&dir.0, "someone-else.service", "FORMAT=text\n");
+    let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
+    intake.send(b"not mine\n");
+    intake.send(b"still not mine\n");
+    let said = intake.stop();
+    assert_eq!(said.matches("refusing").count(), 1, "{said}");
+    assert!(said.contains("no grant"), "{said}");
+}
+
+/// What systemd does for the fd store, enough for one connection: receive
+/// `FDSTORE=1` with its fd, and pass it to the next run.
+struct FakeSystemd {
+    notify: std::os::unix::net::UnixDatagram,
+    notify_path: PathBuf,
+}
+
+impl FakeSystemd {
+    fn new(dir: &Path) -> FakeSystemd {
+        let notify_path = dir.join("notify");
+        let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+        notify
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        FakeSystemd {
+            notify,
+            notify_path,
+        }
+    }
+
+    /// The next notify message, and the fd it carried.
+    fn recv(&self) -> (String, Option<std::os::fd::OwnedFd>) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut buf = [0u8; 4096];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        let mut control = [0u8; 64];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = control.len() as _;
+        let n = unsafe { libc::recvmsg(self.notify.as_raw_fd(), &mut msg, 0) };
+        assert!(n >= 0, "{}", std::io::Error::last_os_error());
+        let mut fd = None;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if !cmsg.is_null() && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let raw = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::c_int);
+                fd = Some(std::os::fd::OwnedFd::from_raw_fd(raw));
+            }
+        }
+        (String::from_utf8_lossy(&buf[..n as usize]).into_owned(), fd)
+    }
+
+    /// Run the intake as systemd would: the listener, then the stored
+    /// fds, from fd 3, named in LISTEN_FDNAMES.
+    fn start(&self, etc: &Path, state: &Path, fds: &[(&dyn std::os::fd::AsRawFd, &str)]) -> Child {
+        use std::os::unix::process::CommandExt;
+        let raw: Vec<i32> = fds.iter().map(|(f, _)| f.as_raw_fd()).collect();
+        let names: Vec<&str> = fds.iter().map(|(_, n)| *n).collect();
+        let mut cmd = Command::new("sh");
+        // `exec` keeps the shell's pid, which is what LISTEN_PID must name.
+        cmd.arg("-c")
+            .arg("LISTEN_PID=$$ exec \"$0\" \"$@\"")
+            .arg(env!("CARGO_BIN_EXE_timberfs"))
+            .args(["socket-intake", "--etc"])
+            .arg(etc)
+            .arg("--state")
+            .arg(state)
+            .env("LISTEN_FDS", raw.len().to_string())
+            .env("LISTEN_FDNAMES", names.join(":"))
+            .env("NOTIFY_SOCKET", &self.notify_path)
+            .env("TIMBERFS_FOLLOWERS", etc.join("no-followers"))
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(move || {
+                let high: Vec<i32> = raw
+                    .iter()
+                    .map(|&fd| libc::fcntl(fd, libc::F_DUPFD, 100))
+                    .collect();
+                for (i, fd) in high.into_iter().enumerate() {
+                    if fd < 0 || libc::dup2(fd, 3 + i as i32) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
+    }
+}
+
+fn stop(child: Child) -> String {
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{said}");
+    said
+}
+
+#[test]
+fn a_restart_loses_nothing_a_connection_sent() {
+    let Some(unit) = own_unit() else {
+        eprintln!("skipped: this test runs in no systemd unit");
+        return;
+    };
+    let dir = Scratch::new("restart");
+    let store = dir.0.join("out").join("kept.log");
+    let state = dir.0.join("state");
+    grant(
+        &dir.0,
+        &unit.name,
+        &format!("STORE_PATH={}\nFORMAT=text\n", store.display()),
+    );
+    let systemd = FakeSystemd::new(&dir.0);
+    let listener = std::os::unix::net::UnixListener::bind(dir.0.join("intake.sock")).unwrap();
+
+    let first = systemd.start(&dir.0, &state, &[(&listener, "intake.socket")]);
+    let mut producer = UnixStream::connect(dir.0.join("intake.sock")).unwrap();
+    producer.write_all(b"before\nhalf a ").unwrap();
+    let (stored, fd) = systemd.recv();
+    assert!(stored.starts_with("FDSTORE=1\nFDNAME="), "{stored}");
+    let fdname = stored
+        .lines()
+        .find_map(|l| l.strip_prefix("FDNAME="))
+        .unwrap()
+        .to_string();
+    let conn = fd.expect("the connection's fd");
+    std::thread::sleep(Duration::from_millis(500));
+    let said = stop(first);
+
+    // Written while nothing is reading: it waits in the socket.
+    producer.write_all(b"line\nwhile down\n").unwrap();
+
+    let second = systemd.start(
+        &dir.0,
+        &state,
+        &[(&listener, "intake.socket"), (&conn, &fdname)],
+    );
+    producer.write_all(b"after\n").unwrap();
+    drop(producer);
+    let (removed, _) = systemd.recv();
+    assert_eq!(removed, format!("FDSTOREREMOVE=1\nFDNAME={fdname}\n"));
+    let said2 = stop(second);
+
+    assert_eq!(
+        query(&store),
+        "before\nhalf a line\nwhile down\nafter\n",
+        "first run:\n{said}\nsecond run:\n{said2}"
+    );
+}

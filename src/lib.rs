@@ -40,5 +40,6 @@ pub mod select;
 pub mod serve;
 pub mod ship;
 pub mod sink;
+pub mod socket_intake;
 pub mod store_json;
 pub mod tally;

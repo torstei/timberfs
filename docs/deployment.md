@@ -280,6 +280,114 @@ logging writer that frames its own events and timestamps. To archive a
 plain-text source instead, drop `--records` from the `ExecStart` (see the
 drop-in below).
 
+### Every producer on one socket — `timberfs-socket.socket` + `timberfs-socket.service`
+
+One unix socket, `/run/timberfs/intake.sock`, and one process for every
+producer on the host. Each connection is written to the store of the systemd
+unit that made it, and a unit may write only when a file grants it. That
+replaces a `timberfs-log@` pair per producer (a FIFO, a process and a
+`SocketGroup=` drop-in each) with one file per producer.
+
+```sh
+systemctl enable --now timberfs-socket.socket
+touch /etc/timberfs/socket.d/unit/checkout.service.conf   # checkout may write `checkout`
+```
+
+**Who is writing.** At accept the intake reads the peer's credentials
+(`SO_PEERCRED`) and its cgroup, and takes the first unit below the slices, the
+way systemd's own `cg_path_get_unit` does. It never takes the last path
+component: a unit with delegation (`user@1000.service`, a container) can
+create child cgroups of any name, and a `checkout.service` inside
+`user@1000.service` is still `user@1000.service`. A process cannot move into
+another unit's cgroup without privilege, so a unit cannot write another
+unit's store. It is the unit, not the uid, because many units share `root` or
+`www-data`. The unit is resolved once per connection; a connection does not
+follow its process into another cgroup. A peer that cannot be identified is
+refused, never guessed at, and so is one outside any service unit.
+
+On a kernel with `SO_PEERPIDFD` (6.5 and later) the intake checks the peer is
+still the process that connected after reading its cgroup. On older kernels a
+peer that exits right after connecting, with its pid reused at once, could be
+read as the new process.
+
+**The grant.** `/etc/timberfs/socket.d/unit/<unit>.conf`, named after the unit:
+no file, no access. The directory is root's, so a file existing is the access
+decision; a package can ship the grant for its own service, and removing it
+revokes it. Each subdirectory of `socket.d` is one kind of identity, so other
+kinds can sit beside `unit/` later. An instance `foo@bar.service` with no file
+of its own uses the template's, `foo@.service.conf`. Grants are read per
+connection, so an edit needs no restart; a connection already open keeps the
+store it was given.
+
+Every key is optional, so an empty file is a complete grant:
+
+| Key | Meaning |
+|---|---|
+| `STORE=` | the store `<forest>/<store>/<store>.log`; default: the unit name without its suffix |
+| `FOREST=` | the forest `STORE` and `SELECT` use, by name; default `default` |
+| `STORE_PATH=` | the store's full path, instead of `STORE` and `FOREST` |
+| `SELECT=` | the one existing store in the forest matching a selector, as `list --select` takes it |
+| `FORMAT=` | `records` (timberfs-records(5), the default) or `text` (lines, stamped on arrival) |
+| `DECLARE=` | what a store is created with: `retain=`, `retain_size=`, `index=`, `wal=`, labels |
+
+```ini
+# /etc/timberfs/socket.d/unit/checkout.service.conf
+FORMAT=records
+DECLARE=index=true retain=365d
+
+# /etc/timberfs/socket.d/unit/worker@.service.conf — every instance its own store
+STORE_PATH=/var/log/timberfs/worker/%i.log
+```
+
+`/etc/timberfs/socket.conf` holds the defaults for `FOREST`, `FORMAT` and
+`DECLARE`, which a grant overrides key by key. `%i` in `STORE`, `STORE_PATH` or
+`SELECT` is the unit's instance as systemd escapes it, which cannot contain a
+`/`. A `SELECT` finding no store, or several, refuses the unit; it never
+creates one. With `SELECT`, labels take part in granting access, so whoever
+may label the stores in that forest is trusted with it.
+
+In the common case a service's package creates its store, with retention and
+labels, and ships the grant beside it, and the intake opens what exists. A
+`STORE` or `STORE_PATH` store that does not exist yet is created with the
+grant's `DECLARE` and `host`. An existing store keeps what it declares.
+
+**One store takes one unit.** A second unit routed to a store another unit
+writes is refused. The unit is recorded in the store's manifest, so this holds
+across restarts and against the other intakes. Keeping two grants from naming
+one store is the operator's job; the refusal is what they see when they get it
+wrong. Several connections from one unit (worker processes) share its store,
+interleaved at record or line boundaries in arrival order. That is a change
+from a FIFO per producer, where one stream is one writer's.
+
+**An unmodified service.** systemd connects a service's output to a unix
+socket when `StandardOutput=file:` names one:
+
+```ini
+# systemctl edit nginx.service
+[Service]
+StandardOutput=file:/run/timberfs/intake.sock
+```
+
+with a grant saying `FORMAT=text`. ⚠ This relies on systemd making that
+connection from the service's own cgroup. Check it on the oldest systemd you
+run before relying on it: a refusal naming `init.scope` or `system.slice`
+means the connection came from the manager instead.
+
+**Restarts.** The `.socket` holds the listening socket, and the `.service`
+hands each accepted connection to systemd's file descriptor store
+(`FileDescriptorStoreMax=`, systemd 236 or later). A restart or an upgrade
+(exit 85) gets every connection back, with what the producer wrote meanwhile
+still in the socket, so a producer sees no `EPIPE`. A graceful stop also
+leaves each connection's half-read record in `/run/timberfs/socket-intake`
+for the next run. A crash can lose that half-read record, at most one per
+connection. A full `systemctl stop` closes the connections.
+
+**Isolation.** Every store has its own writer thread and a bounded queue. A
+slow store holds up only the connections writing it; their peers see their
+sockets fill, which is the backpressure of a full FIFO. The socket is
+world-connectable (`SocketMode=0666`) because the grants decide access, not the
+file mode.
+
 ### Logging from a producer that only writes paths — `timberfs-text@.socket` + `timberfs-text@.service`
 
 The same FIFO pattern for a producer that has no pipe support and can only be

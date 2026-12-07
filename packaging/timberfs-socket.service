@@ -1,0 +1,44 @@
+# Systemd unit for the socket intake (see timberfs-socket.socket).
+#
+# One process for every producer: each connection is identified by the
+# systemd unit of the process that made it, and written to the store that
+# /etc/timberfs/socket.d/unit/<unit>.conf grants it. Shared defaults are in
+# /etc/timberfs/socket.conf. See `man timberfs`, socket-intake.
+#
+# This is socket-activated: enable the .socket, not this unit.
+
+[Unit]
+Description=timberfs socket intake
+Documentation=man:timberfs(1)
+Requires=timberfs-socket.socket
+After=timberfs-socket.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/timberfs socket-intake --exit-on-upgrade
+StandardOutput=journal
+StandardError=journal
+
+# A restart keeps every connection: each accepted one is handed to systemd's
+# file descriptor store, and comes back to the next run with whatever the
+# producer wrote meanwhile still in the socket. A graceful stop leaves each
+# connection's half-read record in the runtime directory for the next run.
+# A crash can lose at most that half-read record per connection. A full
+# stop (not a restart) closes the connections.
+FileDescriptorStoreMax=4096
+NotifyAccess=main
+RuntimeDirectory=timberfs/socket-intake
+RuntimeDirectoryPreserve=restart
+
+# Owns /var/log/timberfs, where a grant that names a store creates it.
+LogsDirectory=timberfs
+
+Restart=always
+RestartSec=1
+# --exit-on-upgrade: the daemon exits 85 when its binary is upgraded on
+# disk; force a restart onto the new binary. SuccessExitStatus keeps it out
+# of the failure log. (Keep --exit-on-upgrade in any ExecStart override.)
+SuccessExitStatus=85
+RestartForceExitStatus=85
+
+# No [Install] section: this is socket-activated. Enable the .socket.

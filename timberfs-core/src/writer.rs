@@ -478,6 +478,16 @@ impl Writer {
         result
     }
 
+    /// One entry with the write window it was given upstream, which it
+    /// keeps.
+    pub fn append_windowed(&mut self, first_ms: u64, last_ms: u64, entry: &[u8]) -> io::Result<()> {
+        let cfg = self.store.cfg;
+        let (result, said) =
+            capture(|| self.file()?.append_windowed(entry, first_ms, last_ms, &cfg));
+        self.notices.extend(said);
+        result
+    }
+
     /// Make what has been appended visible to a live reader. Once per
     /// batch.
     pub fn publish(&mut self) -> io::Result<()> {
