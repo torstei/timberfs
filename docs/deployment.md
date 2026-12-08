@@ -431,7 +431,8 @@ DECLARE=index=true retain=30d app=web
 - **The name is liblxc's,** which is not always the manager's: Incus names a
   container outside the default project `<project>_<instance>`, so `web01` in
   project `shop` is granted by `lxc/shop_web01.conf`. A container name is
-  letters, digits, `-`, `_` and `.`; a cgroup with anything else is refused.
+  1 to 250 bytes of letters, digits, `-`, `_` and `.`, not starting with `.`; a
+  cgroup with any other name is refused when the peer is identified.
   A host that renames liblxc's cgroups (`lxc.cgroup.dir.*`) gets refusals, not
   misrouting.
 - **The cgroup's name decides.** Any `lxc.payload.<name>` cgroup directly

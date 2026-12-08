@@ -67,7 +67,8 @@ const UNIT_TYPES: &[&str] = &[
 ];
 
 const UNIT_NAME_MAX: usize = 255;
-const LXC_NAME_MAX: usize = 255;
+/// A file name's 255 bytes, less the grant file's `.conf`.
+const LXC_NAME_MAX: usize = 255 - ".conf".len();
 
 /// A systemd unit name, checked against systemd's own rules so it is safe
 /// to build a file name from.
@@ -155,10 +156,14 @@ impl From<Unit> for Peer {
 }
 
 impl Peer {
-    /// A container name becomes a file name, so it holds no '/'.
+    /// A container name names its grant file and its default store, so it
+    /// holds no '/' and does not start with '.'.
     pub fn lxc(name: &str) -> anyhow::Result<Peer> {
         if name.is_empty() || name.len() > LXC_NAME_MAX {
             bail!("{name:?} is not a container name: it must be 1 to {LXC_NAME_MAX} bytes");
+        }
+        if name.starts_with('.') {
+            bail!("{name:?} is not a container name: it starts with '.'");
         }
         if let Some(bad) = name
             .chars()
@@ -1853,11 +1858,15 @@ mod tests {
             "0::/lxc.payload.\n",
             "0::/lxc.payload.a b\n",
             "0::/lxc.payload.a:b\n",
+            "0::/lxc.payload..hidden\n",
+            "0::/lxc.payload..\n",
         ] {
             assert_eq!(peer_of_cgroup(text), None, "{text:?}");
         }
         assert!(Peer::parse("lxc:a/b").is_err());
         assert!(Peer::parse("lxc:a+b").is_err());
+        assert!(Peer::parse(&format!("lxc:{}", "a".repeat(250))).is_ok());
+        assert!(Peer::parse(&format!("lxc:{}", "a".repeat(251))).is_err());
     }
 
     #[test]

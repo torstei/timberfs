@@ -2577,7 +2577,10 @@ the peer is the container
 .BR \- ,
 .B _
 and
-.BR . ),
+.BR . ,
+not starting with
+.BR . ,
+at most 250 bytes),
 whatever runs inside it or created the cgroup, and it is granted by
 .IB /etc/timberfs/socket.d/lxc/ NAME .conf\fR,
 which takes the keys and sections below. A store it leaves unnamed is
