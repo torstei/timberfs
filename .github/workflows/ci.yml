@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           python3 -m py_compile tools/timbersh tools/timberview.py \
             tools/timberview tools/timberfs_client.py
@@ -61,7 +61,7 @@ jobs:
       tree: ${{ steps.probe.outputs.tree }}
       hit: ${{ steps.probe.outputs.hit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: probe
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,7 +99,7 @@ jobs:
           - { image: focal,  glibc: "2.31", variant: compat, pkg: timberfs }
           - { image: bionic, glibc: "2.27", variant: bionic, pkg: timberfs-bionic }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         # Depth 0: the build stamps from `git describe`.
         with:
           fetch-depth: 0
@@ -118,7 +118,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Cache cloud base image
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/timberfs-vm-tests
           key: vm-base-${{ matrix.image }}
@@ -172,7 +172,7 @@ jobs:
       - name: Record that this tree passed
         if: needs.vm-seen.outputs.hit != 'yes'
         run: echo "${{ github.sha }}" > vm-pass.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.vm-seen.outputs.hit != 'yes'
         with:
           name: vm-pass-${{ needs.vm-seen.outputs.tree }}

@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         # ⚠ Depth 0: the stamp is `git describe`, which needs the tags and
         # the history to count from. The default shallow checkout has
         # neither, and describe would fail rather than mis-stamp — loudly,
@@ -170,7 +170,7 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/debian/timberfs-bionic_*_amd64.deb "$RUNNER_TEMP/dist/timberfs-bionic_amd64.deb"
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ runner.temp }}/dist/*
 
