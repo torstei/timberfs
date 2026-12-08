@@ -35,7 +35,7 @@ jobs:
     environment:
       name: github-pages
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download every released versioned .deb
         env:
@@ -101,11 +101,11 @@ jobs:
           cp packaging/apt/timberfs-archive-keyring.gpg site/key.gpg
           cp packaging/apt/index.html site/index.html
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         id: deploy
 
       # ⚠ A deployment that reports success is not a site that serves it.

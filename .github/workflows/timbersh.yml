@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         # ⚠ Depth 0: the stamp is `git describe`, which needs the tags and
         # the history to count from.
         with:
@@ -132,7 +132,7 @@ jobs:
           dpkg-deb -c "$RUNNER_TEMP/dist/timberfs-sh_${V}_all.deb"
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ runner.temp }}/dist/*
 
