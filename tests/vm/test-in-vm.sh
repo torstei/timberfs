@@ -5689,6 +5689,35 @@ socket_intake_an_unmodified_service_logs_through_stdout() {
         "$(printf 'from stdout\nsecond line')"
 }
 
+socket_intake_channels_split_one_unit_across_stores() {
+    cat > "$SOCK_GRANTS/vmsock-ch.service.conf" <<'EOF2'
+FALLBACK=rest
+
+[audit]
+
+[rest]
+EOF2
+    # A records stream names its channel; one the grant lacks takes FALLBACK,
+    # and one naming none writes the preamble's store.
+    python3 - <<'PYEOF' || return 1
+for channel in ("audit", "unlisted", None):
+    out = b"\x1estream-start\x1fv=1"
+    if channel:
+        out += b"\x1fchannel=%s" % channel.encode()
+    out += b"\x00"
+    line = b"via %s\n" % (channel or "none").encode()
+    out += b"\x1eentry\x1flen=%d\x00" % len(line) + line + b"\x00"
+    open("/tmp/sock-ch-%s.bin" % (channel or "none"), "wb").write(out)
+PYEOF
+    local c
+    for c in audit unlisted none; do
+        socket_intake_produce vmsock-ch file "/tmp/sock-ch-$c.bin" || return 1
+    done
+    socket_intake_wait_for /var/log/timberfs/vmsock-ch-audit/vmsock-ch-audit.log "via audit" || return 1
+    socket_intake_wait_for /var/log/timberfs/vmsock-ch-rest/vmsock-ch-rest.log "via unlisted" || return 1
+    socket_intake_wait_for /var/log/timberfs/vmsock-ch/vmsock-ch.log "via none"
+}
+
 run_test "socket-intake: socket and service enabled, world-connectable" socket_intake_setup
 run_test "socket-intake: a granted unit writes its own store" socket_intake_a_granted_unit_writes_its_store
 run_test "socket-intake: a unit without a grant is refused, logged once" socket_intake_an_ungranted_unit_is_refused_once
@@ -5696,6 +5725,7 @@ run_test "socket-intake: a records stream lands entry by entry" socket_intake_a_
 run_test "socket-intake: a template grant gives each instance its store" socket_intake_a_template_gives_each_instance_its_store
 run_test "socket-intake: restarts keep the connection, nothing lost" socket_intake_a_restart_keeps_the_connection
 run_test "socket-intake: StandardOutput=file: is identified as the service" socket_intake_an_unmodified_service_logs_through_stdout
+run_test "socket-intake: channels split one unit across stores" socket_intake_channels_split_one_unit_across_stores
 
 run_test "upgrade: appender self-exits, systemd restarts it on the new binary" binary_upgrade_restarts_appender
 run_test "upgrade: mount self-exits, remounts on the new binary" binary_upgrade_restarts_mount

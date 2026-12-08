@@ -358,13 +358,47 @@ labels, and ships the grant beside it, and the intake opens what exists. A
 `STORE` or `STORE_PATH` store that does not exist yet is created with the
 grant's `DECLARE` and `host`. An existing store keeps what it declares.
 
-**One store takes one unit.** A second unit routed to a store another unit
-writes is refused. The unit is recorded in the store's manifest, so this holds
+**One store takes one unit,** though one unit may write several (see channels
+below). A second unit routed to a store another unit writes is refused. The unit is recorded in the store's manifest, so this holds
 across restarts and against the other intakes. Keeping two grants from naming
 one store is the operator's job; the refusal is what they see when they get it
 wrong. Several connections from one unit (worker processes) share its store,
 interleaved at record or line boundaries in arrival order. That is a change
 from a FIFO per producer, where one stream is one writer's.
+
+**Several stores per unit: channels.** A unit that writes several logs with
+different retention lists them as sections of its grant. Each section is a
+channel, and takes the same keys as the preamble; `FOREST` and `DECLARE` it
+does not set come from the preamble. A section is always `FORMAT=records`,
+whatever the preamble says, since a records stream names the channel. A
+section that names no store writes `<unit name without suffix>-<channel>`.
+
+```ini
+# /etc/timberfs/socket.d/unit/exim.service.conf
+# a connection naming no channel writes here
+STORE=exim-main
+# and every section inherits this
+DECLARE=index=true retain=90d
+
+[reject]
+STORE=exim-reject
+DECLARE=index=true retain=365d
+
+[panic]
+```
+
+A records stream names its channel in its `stream-start`, as
+`channel=reject`; the intake reads that first record before it routes the
+connection. A connection has one channel for its whole life, so a
+records-format logging library opens a writer per logger that needs its own
+store. Text, and an unmodified service's stdout, carry no channel and write the
+preamble's store.
+
+A channel the grant does not list is refused, unless the preamble names a
+section to take it: `FALLBACK=<section>`. A producer can then add channels
+before its grant lists them without losing what it writes. Channel names are
+letters, digits, `-` and `_`. The grant still decides which stores a unit
+reaches; a channel only picks one of them.
 
 **An unmodified service.** systemd connects a service's output to a unix
 socket when `StandardOutput=file:` names one:

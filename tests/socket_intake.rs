@@ -293,11 +293,7 @@ fn a_restart_loses_nothing_a_connection_sent() {
     // Written while nothing is reading: it waits in the socket.
     producer.write_all(b"line\nwhile down\n").unwrap();
 
-    let second = systemd.start(
-        &dir.0,
-        &state,
-        &[(&listener, "intake.socket"), (&conn, &fdname)],
-    );
+    let second = systemd.start(&dir.0, &state, &[(&listener, "listen"), (&conn, &fdname)]);
     producer.write_all(b"after\n").unwrap();
     drop(producer);
     let (removed, _) = systemd.recv();
@@ -309,4 +305,61 @@ fn a_restart_loses_nothing_a_connection_sent() {
         "before\nhalf a line\nwhile down\nafter\n",
         "first run:\n{said}\nsecond run:\n{said2}"
     );
+}
+
+#[test]
+fn a_channel_named_in_stream_start_survives_a_restart() {
+    let Some(unit) = own_unit() else {
+        eprintln!("skipped: this test runs in no systemd unit");
+        return;
+    };
+    let dir = Scratch::new("channels");
+    let out = dir.0.join("out");
+    let state = dir.0.join("state");
+    grant(
+        &dir.0,
+        &unit.name,
+        &format!(
+            "STORE_PATH={0}/main.log\n[audit]\nSTORE_PATH={0}/audit.log\n",
+            out.display()
+        ),
+    );
+    let systemd = FakeSystemd::new(&dir.0);
+    let listener = std::os::unix::net::UnixListener::bind(dir.0.join("intake.sock")).unwrap();
+
+    let first = systemd.start(&dir.0, &state, &[(&listener, "intake.socket")]);
+    let mut producer = UnixStream::connect(dir.0.join("intake.sock")).unwrap();
+    // A whole entry, then half of the next.
+    producer
+        .write_all(b"\x1estream-start\x1fv=1\x1fchannel=audit\0\x1eentry\x1flen=3\0a1\n\0\x1eentry\x1flen=3\0a")
+        .unwrap();
+    let (stored, fd) = systemd.recv();
+    let fdname = stored
+        .lines()
+        .find_map(|l| l.strip_prefix("FDNAME="))
+        .unwrap()
+        .to_string();
+    assert!(fdname.ends_with("+audit"), "{stored}");
+    let conn = fd.expect("the connection's fd");
+    std::thread::sleep(Duration::from_millis(500));
+    let said = stop(first);
+
+    let second = systemd.start(
+        &dir.0,
+        &state,
+        &[(&listener, "intake.socket"), (&conn, &fdname)],
+    );
+    producer.write_all(b"2\n\0").unwrap();
+    drop(producer);
+    let (removed, _) = systemd.recv();
+    assert_eq!(removed, format!("FDSTOREREMOVE=1\nFDNAME={fdname}\n"));
+    let said2 = stop(second);
+
+    let runs = format!("first run:\n{said}\nsecond run:\n{said2}");
+    assert_eq!(query(&out.join("audit.log")), "a1\na2\n", "{runs}");
+    let files: Vec<String> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!files.iter().any(|f| f.starts_with("main")), "{files:?}");
 }

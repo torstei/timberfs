@@ -35,9 +35,15 @@ const STORE_PATH: &str = "STORE_PATH";
 const SELECT: &str = "SELECT";
 const FORMAT: &str = "FORMAT";
 const DECLARE: &str = "DECLARE";
+const FALLBACK: &str = "FALLBACK";
 
 const GRANT_KEYS: &[&str] = &[STORE, FOREST, STORE_PATH, SELECT, FORMAT, DECLARE];
+const PREAMBLE_KEYS: &[&str] = &[STORE, FOREST, STORE_PATH, SELECT, FORMAT, DECLARE, FALLBACK];
 const DEFAULT_KEYS: &[&str] = &[FOREST, FORMAT, DECLARE];
+
+/// A channel name travels in a stream-start field and in an fd name, so it
+/// is kept to characters neither gives a meaning.
+const CHANNEL_MAX: usize = 64;
 
 const DEFAULT_FOREST: &str = "default";
 
@@ -211,32 +217,103 @@ pub enum Locate {
     },
 }
 
-/// One unit's grant: its file, merged with the defaults.
+/// The store one channel of a unit writes: a section of its file, or the
+/// preamble, merged with what it inherits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub locate: Locate,
     pub format: Format,
     pub declare: Vec<String>,
+    /// The section this came from; None for the preamble.
+    pub channel: Option<String>,
 }
 
-/// The key/value lines of a file, with their line numbers. Keys outside
-/// `allowed` and repeated keys are errors.
-fn key_values<'a>(
-    text: &'a str,
-    allowed: &[&str],
-) -> anyhow::Result<Vec<(usize, &'a str, &'a str)>> {
-    let mut out: Vec<(usize, &str, &str)> = Vec::new();
+/// One unit's grant file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantFile {
+    /// What a connection naming no channel writes.
+    pub main: Grant,
+    pub channels: BTreeMap<String, Grant>,
+    /// The section a channel the file does not list writes to.
+    pub fallback: Option<String>,
+}
+
+impl GrantFile {
+    /// The grant for a connection on `channel`. None when the file neither
+    /// lists it nor names a fallback.
+    pub fn channel(&self, channel: Option<&str>) -> Option<&Grant> {
+        let Some(name) = channel else {
+            return Some(&self.main);
+        };
+        self.channels
+            .get(name)
+            .or_else(|| self.channels.get(self.fallback.as_deref()?))
+    }
+}
+
+pub fn check_channel(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name.len() > CHANNEL_MAX {
+        bail!("channel {name:?}: a channel name is 1 to {CHANNEL_MAX} characters");
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+    {
+        bail!("channel {name:?}: {bad:?} is not allowed — only letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
+type Lines<'a> = Vec<(usize, &'a str)>;
+
+/// The preamble's lines, then each `[section]`'s, all numbered. Blank and
+/// comment lines are dropped.
+#[allow(clippy::type_complexity)]
+fn split_sections(text: &str) -> anyhow::Result<(Lines<'_>, Vec<(String, usize, Lines<'_>)>)> {
+    let mut preamble = Vec::new();
+    let mut sections: Vec<(String, usize, Lines)> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let line = i + 1;
         let s = raw.trim();
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
+        if let Some(head) = s.strip_prefix('[') {
+            let Some(name) = head.strip_suffix(']') else {
+                bail!("line {line}: a section header ends with ']' — got {s:?}");
+            };
+            let name = name.trim();
+            check_channel(name).with_context(|| format!("line {line}"))?;
+            if let Some((_, first, _)) = sections.iter().find(|(n, _, _)| n == name) {
+                bail!("line {line}: [{name}] was already declared on line {first}");
+            }
+            sections.push((name.to_string(), line, Vec::new()));
+            continue;
+        }
+        match sections.last_mut() {
+            Some((_, _, lines)) => lines.push((line, s)),
+            None => preamble.push((line, s)),
+        }
+    }
+    Ok((preamble, sections))
+}
+
+/// The key/value lines, with their line numbers. Keys outside `allowed`
+/// and repeated keys are errors.
+fn key_values<'a>(
+    lines: &[(usize, &'a str)],
+    allowed: &[&str],
+) -> anyhow::Result<Vec<(usize, &'a str, &'a str)>> {
+    let mut out: Vec<(usize, &str, &str)> = Vec::new();
+    for &(line, s) in lines {
         let Some((key, value)) = s.split_once('=') else {
             bail!("line {line}: expected KEY=VALUE — got {s:?}");
         };
         let (key, value) = (key.trim(), value.trim());
         if !allowed.contains(&key) {
+            if key == FALLBACK {
+                bail!("line {line}: {FALLBACK} belongs in a unit file's preamble, before its first section");
+            }
             if GRANT_KEYS.contains(&key) {
                 bail!(
                     "line {line}: {key} names one unit's store, so it belongs in that unit's file"
@@ -290,8 +367,12 @@ fn check_specifiers(value: &str, templated: bool, line: usize) -> anyhow::Result
 }
 
 pub fn parse_defaults(text: &str) -> anyhow::Result<Defaults> {
+    let (lines, sections) = split_sections(text)?;
+    if let Some((name, line, _)) = sections.first() {
+        bail!("line {line}: [{name}] — sections belong in a unit's file");
+    }
     let mut d = Defaults::default();
-    for (line, key, value) in key_values(text, DEFAULT_KEYS)? {
+    for (line, key, value) in key_values(&lines, DEFAULT_KEYS)? {
         match key {
             FOREST => d.forest = Some(forest_name(value, line)?),
             FORMAT => {
@@ -310,10 +391,65 @@ fn forest_name(value: &str, line: usize) -> anyhow::Result<String> {
     Ok(value.to_string())
 }
 
-/// Parse a unit's grant. `templated` says the file is named for a template
-/// or an instance, which is what makes `%i` meaningful in it.
-pub fn parse_grant(text: &str, templated: bool, defaults: &Defaults) -> anyhow::Result<Grant> {
-    let kv = key_values(text, GRANT_KEYS)?;
+/// Parse a unit's grant file. `templated` says the file is named for a
+/// template or an instance, which is what makes `%i` meaningful in it.
+///
+/// A section inherits FOREST and DECLARE from the preamble, which inherits
+/// them from `defaults`; where its store is, it says itself. A section is
+/// always records, since a records stream-start is what names a channel.
+pub fn parse_grant(text: &str, templated: bool, defaults: &Defaults) -> anyhow::Result<GrantFile> {
+    let (preamble, sections) = split_sections(text)?;
+    let kv = key_values(&preamble, PREAMBLE_KEYS)?;
+    let fallback = kv
+        .iter()
+        .find(|(_, k, _)| *k == FALLBACK)
+        .map(|(l, _, v)| (*l, v.to_string()));
+    let own: Vec<_> = kv.into_iter().filter(|(_, k, _)| *k != FALLBACK).collect();
+    let main = parse_block(&own, templated, defaults, None)?;
+    let inherited = Defaults {
+        forest: Some(match &main.locate {
+            Locate::Named { forest, .. } | Locate::Select { forest, .. } => forest.clone(),
+            Locate::Path(_) => defaults
+                .forest
+                .clone()
+                .unwrap_or_else(|| DEFAULT_FOREST.to_string()),
+        }),
+        format: Some(Format::Records),
+        declare: Some(main.declare.clone()),
+    };
+    let mut channels = BTreeMap::new();
+    for (name, _, lines) in &sections {
+        let kv = key_values(lines, GRANT_KEYS)?;
+        if let Some((line, _, v)) = kv.iter().find(|(_, k, _)| *k == FORMAT) {
+            if Format::parse(v).with_context(|| format!("line {line}"))? != Format::Records {
+                bail!(
+                    "line {line}: [{name}] is a channel, which a records stream-start names, \
+                     so it cannot be {FORMAT}={v}"
+                );
+            }
+        }
+        let grant = parse_block(&kv, templated, &inherited, Some(name))?;
+        channels.insert(name.clone(), grant);
+    }
+    if let Some((line, name)) = &fallback {
+        if !channels.contains_key(name) {
+            bail!("line {line}: {FALLBACK}={name} names no section of this file");
+        }
+    }
+    Ok(GrantFile {
+        main,
+        channels,
+        fallback: fallback.map(|(_, n)| n),
+    })
+}
+
+/// One block of a grant file: the preamble or a section.
+fn parse_block(
+    kv: &[(usize, &str, &str)],
+    templated: bool,
+    defaults: &Defaults,
+    channel: Option<&str>,
+) -> anyhow::Result<Grant> {
     let get = |k: &str| {
         kv.iter()
             .find(|(_, key, _)| *key == k)
@@ -339,7 +475,7 @@ pub fn parse_grant(text: &str, templated: bool, defaults: &Defaults) -> anyhow::
     if let (Some(_), Some((line, _))) = (select, declare) {
         bail!("line {line}: {SELECT} never creates a store, so {DECLARE} has nothing to seed");
     }
-    for (line, key, value) in &kv {
+    for (line, key, value) in kv {
         if matches!(*key, STORE | STORE_PATH | SELECT) {
             check_specifiers(value, templated, *line)?;
         }
@@ -385,6 +521,7 @@ pub fn parse_grant(text: &str, templated: bool, defaults: &Defaults) -> anyhow::
         locate,
         format,
         declare,
+        channel: channel.map(str::to_string),
     })
 }
 
@@ -433,7 +570,7 @@ fn expand(value: &str, unit: &Unit) -> anyhow::Result<String> {
 
 /// The grant file for `unit`: its own, else its template's. None when
 /// neither exists, which refuses the unit.
-pub fn find_grant(etc: &Path, unit: &Unit) -> anyhow::Result<Option<Grant>> {
+pub fn find_grant(etc: &Path, unit: &Unit) -> anyhow::Result<Option<GrantFile>> {
     let defaults = load_defaults(etc)?;
     let candidates = std::iter::once(unit.name.clone()).chain(unit.template());
     for name in candidates {
@@ -498,9 +635,10 @@ pub fn resolve(
     };
     match &grant.locate {
         Locate::Named { forest, store } => {
-            let store = match store {
-                Some(s) => expand(s, unit)?,
-                None => unit.stem(),
+            let store = match (store, &grant.channel) {
+                (Some(s), _) => expand(s, unit)?,
+                (None, None) => unit.stem(),
+                (None, Some(channel)) => format!("{}-{channel}", unit.stem()),
             };
             check_store_name(&store)?;
             let dir = forest_dir(forest)?.join(&store);
@@ -701,7 +839,10 @@ impl Server {
     }
 
     fn serve_counted(&self, conn: UnixStream, restored: Option<String>) {
-        let named = restored.as_deref().and_then(unit_of_fdname);
+        let (named, mut channel) = restored
+            .as_deref()
+            .and_then(parse_fdname)
+            .unwrap_or_default();
         let unit = match named.map_or_else(|| (self.identify)(&conn), Ok) {
             Ok(u) => u,
             Err(e) => {
@@ -710,55 +851,122 @@ impl Server {
                 return;
             }
         };
-        let (tx, format) = match self.route(&unit) {
-            Ok(r) => r,
+        let file = match find_grant(&self.etc, &unit) {
+            Ok(Some(file)) => file,
+            Ok(None) => {
+                self.forget(restored.as_deref());
+                let path = self.etc.join(CONF_DIR).join(UNIT_DIR);
+                let path = path.join(format!("{}.conf", unit.name));
+                self.refuse(
+                    &unit.name,
+                    format!(
+                        "refusing {}: no grant — {} does not exist",
+                        unit.name,
+                        path.display()
+                    ),
+                );
+                return;
+            }
             Err(e) => {
                 self.forget(restored.as_deref());
                 self.refuse(&unit.name, format!("refusing {}: {e:#}", unit.name));
                 return;
             }
         };
-        self.refused.lock().unwrap().remove(&unit.name);
 
         let mut pending = Vec::new();
-        let fdname = match restored {
-            Some(name) => {
-                if let Some(file) = self.pending_file(&name) {
-                    if let Ok(saved) = std::fs::read(&file) {
-                        pending = saved;
-                    }
-                    let _ = std::fs::remove_file(&file);
-                }
-                Some(name)
+        if let Some(file) = restored.as_deref().and_then(|n| self.pending_file(n)) {
+            if let Ok(saved) = std::fs::read(&file) {
+                pending = saved;
             }
-            None => self.store_fd(&conn, &unit),
-        };
+            let _ = std::fs::remove_file(&file);
+        }
 
+        let from_stream = match self.opening(&conn, &mut pending) {
+            Ok(Opening::Channel(c)) => c,
+            Ok(Opening::Stopping) => {
+                // Not routed yet: the next run reads the opening again.
+                let fdname = restored.or_else(|| self.store_fd(&conn, &unit, channel.as_deref()));
+                self.save_pending(fdname.as_deref(), &pending, &unit);
+                return;
+            }
+            Err(e) => {
+                self.forget(restored.as_deref());
+                crate::warning!("timberfs: socket intake: {}: {e:#}", unit.name);
+                return;
+            }
+        };
+        if from_stream.is_some() {
+            channel = from_stream;
+        }
+        let who = match &channel {
+            None => unit.name.clone(),
+            Some(c) => format!("{} channel {c}", unit.name),
+        };
+        let grant = match self.grant_for(&file, channel.as_deref()) {
+            Ok(g) => g,
+            Err(e) => {
+                self.forget(restored.as_deref());
+                self.refuse(&who, format!("refusing {who}: {e:#}"));
+                return;
+            }
+        };
+        let tx = match self.route(&unit, grant) {
+            Ok(tx) => tx,
+            Err(e) => {
+                self.forget(restored.as_deref());
+                self.refuse(&who, format!("refusing {who}: {e:#}"));
+                return;
+            }
+        };
+        self.refused.lock().unwrap().remove(&who);
+
+        let fdname = restored.or_else(|| self.store_fd(&conn, &unit, channel.as_deref()));
         let mut pump = Pump {
-            format,
+            format: grant.format,
             pending,
             started: false,
         };
-        let ended = self.pump(&conn, &mut pump, &tx);
-        match ended {
+        match self.pump(&conn, &mut pump, &tx) {
             Ok(Ended::Eof) => self.forget(fdname.as_deref()),
-            Ok(Ended::Stopping) => {
-                if let (Some(name), false) = (&fdname, pump.pending.is_empty()) {
-                    if let Some(file) = self.pending_file(name) {
-                        if let Err(e) = std::fs::write(&file, &pump.pending) {
-                            crate::warning!(
-                                "timberfs: socket intake: {}: saving {} unread bytes to {}: {e}",
-                                unit.name,
-                                pump.pending.len(),
-                                file.display()
-                            );
-                        }
-                    }
-                }
-            }
+            Ok(Ended::Stopping) => self.save_pending(fdname.as_deref(), &pump.pending, &unit),
             Err(e) => {
                 self.forget(fdname.as_deref());
-                crate::warning!("timberfs: socket intake: {}: {e:#}", unit.name);
+                crate::warning!("timberfs: socket intake: {who}: {e:#}");
+            }
+        }
+    }
+
+    /// The grant a connection on `channel` writes by.
+    fn grant_for<'a>(
+        &self,
+        file: &'a GrantFile,
+        channel: Option<&str>,
+    ) -> anyhow::Result<&'a Grant> {
+        if let Some(c) = channel {
+            check_channel(c)?;
+        }
+        let Some(grant) = file.channel(channel) else {
+            bail!(
+                "the grant lists no [{}] and names no {FALLBACK}",
+                channel.unwrap_or_default()
+            );
+        };
+        Ok(grant)
+    }
+
+    /// Read until the connection's first record shows whether it is a
+    /// stream-start naming a channel. What was read stays in `pending`.
+    fn opening(&self, conn: &UnixStream, pending: &mut Vec<u8>) -> anyhow::Result<Opening> {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            if let Some(channel) = stream_channel(pending) {
+                return Ok(Opening::Channel(channel));
+            }
+            match self.read_some(conn, &mut buf)? {
+                Got::Bytes(n) => pending.extend_from_slice(&buf[..n]),
+                Got::Eof => return Ok(Opening::Channel(None)),
+                Got::Stopping => return Ok(Opening::Stopping),
             }
         }
     }
@@ -769,14 +977,33 @@ impl Server {
         pump: &mut Pump,
         tx: &SyncSender<Msg>,
     ) -> anyhow::Result<Ended> {
-        // Bytes saved by a previous run come first.
+        // Bytes read before routing, or saved by a previous run, come first.
         if !pump.feed(&[], tx)? {
             return Ok(Ended::Eof);
         }
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            match self.read_some(conn, &mut buf)? {
+                Got::Stopping => return Ok(Ended::Stopping),
+                Got::Eof => {
+                    pump.finish(tx)?;
+                    return Ok(Ended::Eof);
+                }
+                Got::Bytes(n) => {
+                    if !pump.feed(&buf[..n], tx)? {
+                        return Ok(Ended::Eof);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The next read, looking up every `POLL_MS` to see whether the process
+    /// is stopping.
+    fn read_some(&self, conn: &UnixStream, buf: &mut [u8]) -> std::io::Result<Got> {
+        loop {
             if self.stopping.load(Ordering::Acquire) {
-                return Ok(Ended::Stopping);
+                return Ok(Got::Stopping);
             }
             let mut pfd = libc::pollfd {
                 fd: conn.as_raw_fd(),
@@ -792,20 +1019,32 @@ impl Server {
                 if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(e.into());
+                return Err(e);
             }
-            let n = match (&*conn).read(&mut buf) {
-                Ok(n) => n,
+            match (&*conn).read(buf) {
+                Ok(0) => return Ok(Got::Eof),
+                Ok(n) => return Ok(Got::Bytes(n)),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if n == 0 {
-                pump.finish(tx)?;
-                return Ok(Ended::Eof);
+                Err(e) => return Err(e),
             }
-            if !pump.feed(&buf[..n], tx)? {
-                return Ok(Ended::Eof);
-            }
+        }
+    }
+
+    /// Leave a stopping connection's unparsed bytes for the next run.
+    fn save_pending(&self, fdname: Option<&str>, pending: &[u8], unit: &Unit) {
+        let Some(file) = fdname.and_then(|n| self.pending_file(n)) else {
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        if let Err(e) = std::fs::write(&file, pending) {
+            crate::warning!(
+                "timberfs: socket intake: {}: saving {} unread bytes to {}: {e}",
+                unit.name,
+                pending.len(),
+                file.display()
+            );
         }
     }
 
@@ -814,11 +1053,11 @@ impl Server {
     }
 
     /// Hand the connection to the fd store, named so a later run knows
-    /// its unit without asking the peer.
-    fn store_fd(&self, conn: &UnixStream, unit: &Unit) -> Option<String> {
+    /// its unit and channel without asking the peer.
+    fn store_fd(&self, conn: &UnixStream, unit: &Unit, channel: Option<&str>) -> Option<String> {
         let store = self.fdstore.as_ref()?;
         let n = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let name = fdname(self.epoch, n, unit);
+        let name = fdname(self.epoch, n, unit, channel);
         match store.add(conn.as_raw_fd(), &name) {
             Ok(()) => Some(name),
             Err(e) => {
@@ -857,20 +1096,10 @@ impl Server {
         }
     }
 
-    /// The queue of the store `unit` writes, opening the store if this is
-    /// its first connection.
-    fn route(&self, unit: &Unit) -> anyhow::Result<(SyncSender<Msg>, Format)> {
-        let Some(grant) = find_grant(&self.etc, unit)? else {
-            bail!(
-                "no grant — {} does not exist",
-                self.etc
-                    .join(CONF_DIR)
-                    .join(UNIT_DIR)
-                    .join(format!("{}.conf", unit.name))
-                    .display()
-            );
-        };
-        let target = resolve(&grant, unit, &self.forest_dir)?;
+    /// The queue of the store `grant` gives `unit`, opening the store if
+    /// this is its first connection.
+    fn route(&self, unit: &Unit, grant: &Grant) -> anyhow::Result<SyncSender<Msg>> {
+        let target = resolve(grant, unit, &self.forest_dir)?;
         let path = target.path();
         let mut lanes = self.lanes.lock().unwrap();
         if let Some(lane) = lanes.get(&path) {
@@ -881,7 +1110,7 @@ impl Server {
                     lane.unit
                 );
             }
-            return Ok((lane.tx.clone(), target.format));
+            return Ok(lane.tx.clone());
         }
         if !target.may_create && !crate::format::rings_path(&target.dir, &target.name).exists() {
             bail!("{} does not exist", path.display());
@@ -907,7 +1136,7 @@ impl Server {
                 thread,
             },
         );
-        Ok((tx, target.format))
+        Ok(tx)
     }
 
     /// What a store is created with: the host, then the grant's DECLARE.
@@ -1032,6 +1261,18 @@ enum Ended {
     Stopping,
 }
 
+enum Got {
+    Bytes(usize),
+    Eof,
+    Stopping,
+}
+
+enum Opening {
+    /// The channel the stream-start names, if the stream opens with one.
+    Channel(Option<String>),
+    Stopping,
+}
+
 /// One connection's bytes not yet turned into entries.
 struct Pump {
     format: Format,
@@ -1128,15 +1369,7 @@ fn next_record(buf: &[u8], started: &mut bool) -> anyhow::Result<Option<(usize, 
         }
         return Ok(None);
     };
-    let hdr = &buf[1..nul];
-    let mut parts = hdr.split(|&b| b == 0x1f);
-    let kind = parts.next().unwrap_or_default();
-    let fields: Vec<(&[u8], &[u8])> = parts
-        .filter_map(|p| {
-            let eq = memchr::memchr(b'=', p)?;
-            Some((&p[..eq], &p[eq + 1..]))
-        })
-        .collect();
+    let (kind, fields) = header(&buf[1..nul]);
     let number = |key: &[u8]| -> Option<u64> {
         let (_, v) = fields.iter().find(|(k, _)| *k == key)?;
         std::str::from_utf8(v).ok()?.parse().ok()
@@ -1179,21 +1412,73 @@ fn next_record(buf: &[u8], started: &mut bool) -> anyhow::Result<Option<(usize, 
     Ok(Some((end, Some(Msg::Entry { first, last, data }))))
 }
 
-/// `c<epoch>.<n>-<unit>`, with the ':' a unit may hold but an fd name may
-/// not written `%3a`.
-fn fdname(epoch: u64, n: usize, unit: &Unit) -> String {
-    let name = format!("c{epoch:x}.{n}-{}", unit.name.replace(':', "%3a"));
+/// A record header's kind and its fields.
+#[allow(clippy::type_complexity)]
+fn header(hdr: &[u8]) -> (&[u8], Vec<(&[u8], &[u8])>) {
+    let mut parts = hdr.split(|&b| b == 0x1f);
+    let kind = parts.next().unwrap_or_default();
+    let fields = parts
+        .filter_map(|p| {
+            let eq = memchr::memchr(b'=', p)?;
+            Some((&p[..eq], &p[eq + 1..]))
+        })
+        .collect();
+    (kind, fields)
+}
+
+/// The channel a stream-start at the head of `buf` names. None while `buf`
+/// holds too little to tell; Some(None) when the stream does not open with
+/// a stream-start, or it names no channel.
+fn stream_channel(buf: &[u8]) -> Option<Option<String>> {
+    if *buf.first()? != 0x1e {
+        return Some(None);
+    }
+    let Some(nul) = memchr::memchr(0, buf) else {
+        return (buf.len() as u64 > crate::records::MAX_RECORD_HEADER).then_some(None);
+    };
+    let (kind, fields) = header(&buf[1..nul]);
+    if kind != b"stream-start" {
+        return Some(None);
+    }
+    Some(
+        fields
+            .iter()
+            .find(|(k, _)| *k == b"channel")
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned()),
+    )
+}
+
+/// `c<epoch>.<n>-<unit>+<channel>`: the ':' a unit may hold but an fd name
+/// may not is written `%3a`, and `+<channel>` is there when the connection
+/// has one.
+fn fdname(epoch: u64, n: usize, unit: &Unit, channel: Option<&str>) -> String {
+    let id = format!("c{epoch:x}.{n}");
+    let channel = channel.map(|c| format!("+{c}")).unwrap_or_default();
+    let name = format!("{id}-{}{channel}", unit.name.replace(':', "%3a"));
     if name.len() <= FDNAME_MAX {
         name
     } else {
         // Too long to carry the unit: a restart asks the peer again.
-        format!("c{epoch:x}.{n}")
+        format!("{id}{channel}")
     }
 }
 
-fn unit_of_fdname(name: &str) -> Option<Unit> {
-    let (_, unit) = name.strip_prefix('c')?.split_once('-')?;
-    Unit::parse(&unit.replace("%3a", ":")).ok()
+/// The unit and channel an fd name carries; None when it does not name a
+/// connection.
+fn parse_fdname(name: &str) -> Option<(Option<Unit>, Option<String>)> {
+    let rest = name.strip_prefix('c')?;
+    let (epoch, _) = rest.split_once('.')?;
+    if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (rest, channel) = match rest.rsplit_once('+') {
+        Some((r, c)) if check_channel(c).is_ok() => (r, Some(c.to_string())),
+        _ => (rest, None),
+    };
+    let unit = rest
+        .split_once('-')
+        .and_then(|(_, u)| Unit::parse(&u.replace("%3a", ":")).ok());
+    Some((unit, channel))
 }
 
 const FDNAME_MAX: usize = 255;
@@ -1295,7 +1580,7 @@ fn passed_fds() -> Passed {
     let mut names = names.split(':');
     for fd in 3..3 + count {
         let name = names.next().unwrap_or_default().to_string();
-        if unit_of_fdname(&name).is_some() || is_conn_name(&name) {
+        if parse_fdname(&name).is_some() {
             passed
                 .connections
                 .push((unsafe { UnixStream::from_raw_fd(fd) }, name));
@@ -1309,12 +1594,6 @@ fn passed_fds() -> Passed {
         std::env::remove_var(var);
     }
     passed
-}
-
-fn is_conn_name(name: &str) -> bool {
-    name.strip_prefix('c')
-        .and_then(|r| r.split_once('.'))
-        .is_some_and(|(e, _)| !e.is_empty() && e.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// The socket to bind when systemd passed none.
@@ -1512,8 +1791,12 @@ mod tests {
         );
     }
 
+    fn main_grant(text: &str, templated: bool, d: &Defaults) -> anyhow::Result<Grant> {
+        Ok(parse_grant(text, templated, d)?.main)
+    }
+
     fn grant(text: &str) -> anyhow::Result<Grant> {
-        parse_grant(text, false, &Defaults::default())
+        main_grant(text, false, &Defaults::default())
     }
 
     #[test]
@@ -1528,6 +1811,7 @@ mod tests {
                 },
                 format: Format::Records,
                 declare: vec![],
+                channel: None,
             }
         );
     }
@@ -1536,7 +1820,7 @@ mod tests {
     fn the_unit_file_overrides_the_defaults() {
         let d =
             parse_defaults("FOREST=apps\nFORMAT=text\nDECLARE=retain=90d index=true\n").unwrap();
-        let inherited = parse_grant("", false, &d).unwrap();
+        let inherited = main_grant("", false, &d).unwrap();
         assert_eq!(inherited.format, Format::Text);
         assert_eq!(inherited.declare, vec!["retain=90d", "index=true"]);
         assert_eq!(
@@ -1546,7 +1830,7 @@ mod tests {
                 store: None
             }
         );
-        let own = parse_grant(
+        let own = main_grant(
             "FORMAT=records\nDECLARE=retain=365d\nFOREST=other\n",
             false,
             &d,
@@ -1624,26 +1908,26 @@ mod tests {
     #[test]
     fn a_template_expands_the_instance() {
         let d = Defaults::default();
-        let by_path = parse_grant("STORE_PATH=/var/log/timberfs/foo/%i.log\n", true, &d).unwrap();
+        let by_path = main_grant("STORE_PATH=/var/log/timberfs/foo/%i.log\n", true, &d).unwrap();
         let t = resolve(&by_path, &unit("foo@bar.service"), forests).unwrap();
         assert_eq!(t.dir, PathBuf::from("/var/log/timberfs/foo"));
         assert_eq!(t.name, "bar.log");
 
-        let by_name = parse_grant("STORE=foo-%i\n", true, &d).unwrap();
+        let by_name = main_grant("STORE=foo-%i\n", true, &d).unwrap();
         let t = resolve(&by_name, &unit("foo@bar.service"), forests).unwrap();
         assert_eq!(
             t.path(),
             PathBuf::from("/var/log/timberfs/foo-bar/foo-bar.log")
         );
 
-        let literal = parse_grant("STORE=100%%-%i\n", true, &d).unwrap();
+        let literal = main_grant("STORE=100%%-%i\n", true, &d).unwrap();
         let t = resolve(&literal, &unit("foo@x.service"), forests).unwrap();
         assert_eq!(t.name, "100%-x.log");
     }
 
     #[test]
     fn an_expansion_cannot_leave_the_path() {
-        let g = parse_grant("STORE_PATH=/srv/%i/x.log\n", true, &Defaults::default()).unwrap();
+        let g = main_grant("STORE_PATH=/srv/%i/x.log\n", true, &Defaults::default()).unwrap();
         // systemd escapes a leading '.' in an instance, so this is a forged
         // name; it is still refused.
         let err = resolve(&g, &unit("foo@...service"), forests);
@@ -1660,7 +1944,10 @@ mod tests {
         std::fs::write(d.join("foo@special.service.conf"), "STORE=special\n").unwrap();
         std::fs::write(d.join("plain.service.conf"), "").unwrap();
 
-        let g = find_grant(&etc, &unit("foo@bar.service")).unwrap().unwrap();
+        let g = find_grant(&etc, &unit("foo@bar.service"))
+            .unwrap()
+            .unwrap()
+            .main;
         assert_eq!(g.format, Format::Text);
         assert_eq!(
             g.locate,
@@ -1671,7 +1958,8 @@ mod tests {
         );
         let g = find_grant(&etc, &unit("foo@special.service"))
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .main;
         assert!(matches!(g.locate, Locate::Named { store: Some(ref s), .. } if s == "special"));
         assert!(find_grant(&etc, &unit("plain.service")).unwrap().is_some());
         assert!(find_grant(&etc, &unit("other.service")).unwrap().is_none());
@@ -1701,7 +1989,7 @@ mod tests {
             crate::bark::cmd_create(&dest, false, false, None, None, false, &sets, false).unwrap();
         }
         let in_forest = |_: &str| Ok(forest.clone());
-        let g = parse_grant(
+        let g = main_grant(
             "SELECT=[service=foo,instance=%i]\n",
             true,
             &Defaults::default(),
@@ -1785,6 +2073,157 @@ mod tests {
             0,
             "nothing created"
         );
+        let _ = std::fs::remove_dir_all(&etc);
+        let _ = std::fs::remove_dir_all(&forest);
+    }
+
+    #[test]
+    fn sections_are_channels_that_inherit_the_preamble() {
+        let d = parse_defaults("FOREST=apps\n").unwrap();
+        let file = parse_grant(
+            "STORE=exim-main\nFORMAT=text\nDECLARE=index=true retain=90d\nFALLBACK=other\n\n\
+             [reject]\nSTORE=exim-reject\nDECLARE=retain=365d\n\n\
+             [panic]\n\n[other]\nFORMAT=records\n",
+            false,
+            &d,
+        )
+        .unwrap();
+        assert_eq!(file.fallback.as_deref(), Some("other"));
+        let reject = &file.channels["reject"];
+        assert_eq!(reject.declare, vec!["retain=365d"]);
+        assert_eq!(
+            reject.locate,
+            Locate::Named {
+                forest: "apps".into(),
+                store: Some("exim-reject".into())
+            }
+        );
+        let panic = &file.channels["panic"];
+        assert_eq!(panic.declare, vec!["index=true", "retain=90d"]);
+        assert_eq!(panic.format, Format::Records);
+
+        let main = file.channel(None).unwrap();
+        assert_eq!(main.channel, None);
+        assert_eq!(main.format, Format::Text);
+        assert_eq!(file.channel(Some("reject")).unwrap(), reject);
+        let unknown = file.channel(Some("nope")).unwrap();
+        assert_eq!(unknown.channel.as_deref(), Some("other"));
+
+        let in_forest = |_: &str| Ok(PathBuf::from("/var/log/timberfs"));
+        let t = resolve(panic, &unit("exim.service"), in_forest).unwrap();
+        assert_eq!(
+            t.path(),
+            PathBuf::from("/var/log/timberfs/exim-panic/exim-panic.log")
+        );
+
+        let strict = parse_grant("[a]\n", false, &Defaults::default()).unwrap();
+        assert!(strict.channel(Some("b")).is_none());
+        assert!(strict.channel(Some("a")).is_some());
+    }
+
+    #[test]
+    fn a_section_expands_the_instance() {
+        let file = parse_grant("[err]\nSTORE=foo-%i-err\n", true, &Defaults::default()).unwrap();
+        let t = resolve(&file.channels["err"], &unit("foo@bar.service"), forests).unwrap();
+        assert_eq!(t.name, "foo-bar-err.log");
+    }
+
+    #[test]
+    fn malformed_sections_are_refused() {
+        for (text, says) in [
+            ("FALLBACK=x\n[y]\n", "names no section"),
+            ("[y]\nFALLBACK=y\n", "belongs in a unit file's preamble"),
+            ("[a.b]\n", "not allowed"),
+            ("[]\n", "1 to 64"),
+            ("[a]\n[a]\n", "already declared"),
+            ("[a\n", "ends with ']'"),
+            ("[a]\nSTORE=x-%i\n", "only a file for a template"),
+            ("[a]\nSTORE=x\nSTORE=y\n", "already set"),
+            ("[a]\nSELECT=[a=b]\nSTORE=x\n", "STORE cannot"),
+            ("[a]\nFORMAT=text\n", "cannot be FORMAT=text"),
+        ] {
+            let err = format!("{:#}", grant(text).unwrap_err());
+            assert!(err.contains(says), "{text:?}: {err}");
+        }
+        let err = parse_defaults("[a]\n").unwrap_err().to_string();
+        assert!(err.contains("sections belong in a unit's file"), "{err}");
+    }
+
+    #[test]
+    fn an_fd_name_carries_the_unit_and_channel() {
+        let u = unit("a:b@c.service");
+        for channel in [None, Some("reject")] {
+            let name = fdname(0xabc, 7, &u, channel);
+            assert!(!name.contains(':'), "{name}");
+            let (got, ch) = parse_fdname(&name).unwrap();
+            assert_eq!(got, Some(u.clone()));
+            assert_eq!(ch.as_deref(), channel);
+        }
+        let long = unit(&format!("{}.service", "x".repeat(240)));
+        let (got, ch) = parse_fdname(&fdname(1, 2, &long, Some("err"))).unwrap();
+        assert_eq!((got, ch.as_deref()), (None, Some("err")));
+        assert_eq!(parse_fdname("c1.0"), Some((None, None)));
+        for not_ours in ["listen", "reject", "c-x", "cz.1-a.service"] {
+            assert_eq!(parse_fdname(not_ours), None, "{not_ours}");
+        }
+    }
+
+    #[test]
+    fn the_opening_stream_start_names_the_channel() {
+        let start = b"\x1estream-start\x1fv=1\x1fchannel=reject\0".as_slice();
+        assert_eq!(stream_channel(b""), None);
+        assert_eq!(stream_channel(&start[..10]), None);
+        assert_eq!(stream_channel(start), Some(Some("reject".into())));
+        assert_eq!(stream_channel(b"\x1estream-start\x1fv=1\0"), Some(None));
+        assert_eq!(stream_channel(b"\x1eentry\x1flen=1\0x\0"), Some(None));
+        assert_eq!(stream_channel(b"plain text"), Some(None));
+    }
+
+    fn records(channel: Option<&str>, lines: &[&str]) -> Vec<u8> {
+        let mut out = b"\x1estream-start\x1fv=1".to_vec();
+        if let Some(c) = channel {
+            out.extend(format!("\x1fchannel={c}").as_bytes());
+        }
+        out.push(0);
+        for line in lines {
+            out.extend(format!("\x1eentry\x1flen={}\0{line}\0", line.len()).as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_connection_writes_the_store_its_stream_start_names() {
+        let etc = tempdir();
+        let forest = tempdir();
+        let units = etc.join(CONF_DIR).join(UNIT_DIR);
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(units.join("exim.service.conf"), "[reject]\n").unwrap();
+        std::fs::write(units.join("loose.service.conf"), "FALLBACK=rest\n[rest]\n").unwrap();
+        let who = Arc::new(Mutex::new(String::new()));
+        let s = server(&etc, &forest, Arc::clone(&who));
+        let exists = |store: &str| {
+            crate::format::rings_path(&forest.join(store), &format!("{store}.log")).exists()
+        };
+
+        connect(&s, &who, "exim.service", &records(None, &["main"]));
+        connect(&s, &who, "exim.service", &records(Some("reject"), &["r"]));
+        assert!(s.refused.lock().unwrap().is_empty());
+        assert!(exists("exim") && exists("exim-reject"));
+
+        connect(&s, &who, "exim.service", &records(Some("nope"), &["x"]));
+        connect(&s, &who, "exim.service", &records(Some("a:b"), &["x"]));
+        {
+            let refused = s.refused.lock().unwrap();
+            for key in ["nope", "a:b"] {
+                let key = format!("exim.service channel {key}");
+                assert!(refused.contains(&key), "{key} in {refused:?}");
+            }
+        }
+        assert!(!exists("exim-nope"));
+
+        connect(&s, &who, "loose.service", &records(Some("new"), &["x"]));
+        assert!(exists("loose-rest"));
+        s.close_all();
         let _ = std::fs::remove_dir_all(&etc);
         let _ = std::fs::remove_dir_all(&forest);
     }

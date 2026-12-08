@@ -2662,6 +2662,33 @@ store is the operator's job; this is what they see when they get it wrong.
 Several connections from ONE unit (worker processes) share its store and are
 interleaved whole: a record, or a line, at a time.
 .PP
+.B Channels: several stores per unit.
+A grant can list sections,
+.BI [ CHANNEL ]\fR,
+each taking the keys above; what a section does not set of
+.B FOREST
+and
+.B DECLARE
+it takes from the lines before the first section. A section is always
+.BR FORMAT=records ,
+and one naming no store writes
+.IB STEM \- CHANNEL\fR,
+.I STEM
+being the unit's name without its suffix. A connection has one channel for
+its life, named in a records stream's
+.B stream\-start
+as
+.BR channel= NAME ,
+which the intake reads before it routes the connection. A connection naming
+no channel, and every text connection, writes the store the lines before
+the first section give. A channel the grant does not list is refused, unless the
+grant sets
+.BI FALLBACK= SECTION
+before its first section. Channel names are letters, digits,
+.B \-
+and
+.BR _ .
+.PP
 .B A restart keeps the connections.
 Under
 .B timberfs\-socket.service

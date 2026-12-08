@@ -55,3 +55,24 @@
 #STORE_PATH=/var/log/timberfs/worker/%i.log
 # or
 #SELECT=[service=worker,instance=%i]
+
+# --- /etc/timberfs/socket.d/unit/exim.service.conf -------------------------
+
+# Several stores for one unit: each [section] is a channel, taking the keys
+# above. FOREST and DECLARE it does not set come from the lines before the
+# first section. A section is always records, and one naming no store writes
+# <unit>-<channel> (exim-panic below). A records producer names its channel
+# in stream-start (channel=reject); a connection naming none, and every text
+# connection, writes the preamble's store.
+#
+#STORE=exim-main
+#DECLARE=index=true retain=90d
+#
+# A channel no section lists is refused, unless this names a section for it:
+#FALLBACK=panic
+#
+#[reject]
+#STORE=exim-reject
+#DECLARE=index=true retain=365d
+#
+#[panic]
