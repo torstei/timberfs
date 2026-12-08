@@ -25,6 +25,11 @@ store. Everything else beside them is a sidecar.
 
 **bundle** — see **`.timber`**.
 
+**channel** — which of a unit's stores a `socket-intake` connection writes: a
+`[section]` of the unit's grant, named by `channel=` in the stream's
+`stream-start`. One per connection; a stream naming none writes the store the
+grant names before its first section. → `timberfs(1)` **socket-intake**, `timberfs-records(5)`
+
 **chunk** — the shared unit of compression, indexing, retention and
 random-access read: one self-contained zstd frame plus one `.rings` record.
 → [design](design.md#on-disk-format)
@@ -171,7 +176,8 @@ only reports, exiting non-zero when the store is not in one consistent state.
 → [design](design.md#the-bark-manifest), [receiving end](plans/receiving-end.md)
 
 **intake** — a way in: plain text, the records stream, a file a producer keeps
-writing, Fluentd Forward, OTLP, or frames. A store's path says what it *is*,
+writing, one unix socket for every service on a host, Fluentd Forward, OTLP,
+or frames. A store's path says what it *is*,
 never which intake wrote it.
 → [deployment](deployment.md#one-layout-no-intake-in-the-path)
 
@@ -327,6 +333,15 @@ crash, `.bark` what you declared. Missing means scan, never a wrong answer.
 
 **skippable frame** — the inert zstd frame a head-drop leaves behind where
 filesystem-block alignment stopped the cut short. Stock `zstd -dc` ignores it.
+
+**`socket-intake`** — one unix socket, `/run/timberfs/intake.sock`, for every
+service on a host. A connection is written to the store of the systemd unit
+that made it, read from its cgroup, and only a unit with a grant file in
+`/etc/timberfs/socket.d/unit/` may write. It reads the **records stream** only.
+A grant can list sections, each a **channel** with its own store, and a stream
+names its channel in its `stream-start`.
+→ [deployment](deployment.md#every-producer-on-one-socket--timberfs-socketsocket--timberfs-socketservice),
+`timberfs(1)` **socket-intake**
 
 **store** — the unit of everything: one log, its backing pair, its sidecars, its
 declared facts and its identity. In OTLP terms a store *is* a service.
