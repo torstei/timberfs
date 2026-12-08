@@ -91,7 +91,7 @@ oldest data continuously (no rotate-and-delete, no seams), as a property of the
 --retain-size 50G` or `timberfs set backing/app.log retain=90d` (live, no
 restart).
 
-Five ways in, in increasing order of commitment:
+The ways in, in increasing order of commitment:
 
 **a) Keep importing on a timer** — zero changes to your logging. Re-import
 checks the join between what's stored and the file and appends only the growth,
@@ -874,7 +874,7 @@ sudo dpkg -i target/debian/timberfs_*.deb
 ```
 
 The package installs `/usr/bin/timberfs`, `timber-filter`, `timber-otlp` and
-eight systemd unit families: `timberfs@<instance>` (a template) to mount a
+these systemd unit families: `timberfs@<instance>` (a template) to mount a
 store at boot, a socket-activated `timberfs-log@<instance>` (also a template)
 to stream a records producer into a store without a mount, its plain-text
 sibling `timberfs-text@<instance>` for a producer that can only log to a path
@@ -882,15 +882,19 @@ sibling `timberfs-text@<instance>` for a producer that can only log to a path
 to read a file a producer keeps writing (no coupling to that producer at all),
 `timberfs-file@<set>` to read a whole SYSTEM's files that way — exim's three
 logs, apache's two — from one config and one process, each with its own name,
-labels and retention, socket-activated `timberfs-forward` and `timberfs-otlp` (not templated — both
-multiplex every stream over one listener) for the two network intakes above,
+labels and retention, `timberfs-socket` for every records-writing service on
+the host through one unix socket, each written to the store its systemd unit
+is granted, socket-activated `timberfs-forward` and `timberfs-otlp` (not
+templated — both multiplex every stream over one listener) for the two network
+intakes above, `timberfs-frames` to receive another timberfs's stores verbatim,
+`timberfs-incus` to tap incus instance consoles,
 and — in the other direction — `timberfs-follower@<instance>`, which runs a
 *registered* follower: which stores and what consumes them come from the
 declaration rather than from a per-instance `.conf`, so it is one unit per
 destination and not one per store.
 
 See **[Deploying timberfs](docs/deployment.md)** for the directory layout, all
-eight unit families, the ownership/permission model, and
+its unit families, the ownership/permission model, and
 self-restart-on-upgrade.
 
 ## Roadmap

@@ -20,6 +20,9 @@ pass its own paths.
                                           which stores it reads and what consumes them
                                           live in its declaration (chmod 0600)
 /etc/timberfs/forests.d/*.conf            forests: directories searched by handle (see below)
+/etc/timberfs/file.d/<set>.conf           a file intake's set: the files one system writes
+/etc/timberfs/socket.conf                 the socket intake's defaults for every grant
+/etc/timberfs/socket.d/unit/<unit>.conf   a unit's grant to write through the socket intake
 
 /var/lib/timberfs/followers/<name>/       one directory per FOLLOWER (StateDirectory=),
                                           holding CONSUMER state — deliberately not
@@ -33,6 +36,9 @@ pass its own paths.
                                           tmpfiles.d)
 /run/timberfs/text/<instance>.pipe        plain-text intake FIFO, same but for the
                                           timberfs-text@ pair (Apache, nginx)
+/run/timberfs/intake.sock                 the socket intake, for every service on the host
+/run/timberfs/socket-intake/              what a stopping socket intake leaves for its
+                                          next run: each connection's half-read record
 
 /var/log/timberfs/<name>/                 one directory per STORE, named after the
                                           store, whatever intake writes it —
@@ -47,8 +53,10 @@ pass its own paths.
     <name>.log.lock                         the store's writer lock
   .timberfs.lock                            the directory lock (see Locking)
 
-    <name> is the instance for the FIFO and follower templates, the tag for the
-    Forward intake, and the route value (default service.name) for the OTLP one.
+    <name> is the instance for the FIFO and follower templates, the section for a
+    file intake, the tag for the Forward intake, the route value (default
+    service.name) for the OTLP one, and for the socket intake the grant's STORE
+    (default the unit's name without its suffix, or <that>-<channel>).
 ```
 
 ### One layout, no intake in the path
@@ -223,10 +231,11 @@ caller cannot fix. See `man timberfs` (QUERY CEILINGS).
 
 ## systemd units
 
-Six independent families ship with the package: one mount, four intakes
-(FIFO, Forward, OTLP and the native replication wire) and one shipper,
-`timberfs-follower@`, which takes its configuration from the follower registry
-— one instance per DESTINATION, not one per store.
+The package ships one mount, the intakes and one shipper. The intakes are the
+FIFO pairs, the file intake, the socket intake, Forward, OTLP, incus and the
+native replication wire. The shipper, `timberfs-follower@`, takes its
+configuration from the follower registry: one instance per DESTINATION, not one
+per store.
 
 The three protocol intakes take data from *other* systems and compress it
 here; `timberfs-frames` takes it from another timberfs and copies the
@@ -1592,6 +1601,9 @@ Generators must match or lag the timberfs they talk to, never lead it.
   `User=` drop-in there wants a group like `adm` on a Debian `/var/log`.
   (The Forward intake has no FIFO — it is a TCP listener, gated by the address
   it binds, not by filesystem permissions.)
+- **The socket intake's socket** is `0666`: any process may connect, and the
+  grant files in `/etc/timberfs/socket.d/unit/` decide which units may write and
+  where. The intake runs as root and creates the store directories it writes.
 - **Readers vs. writers.** `query` and `info` are read-only — they need only
   read access to the store, not write access to its directory. `append`,
   `index`, `reindex` and `rotate` are writers and *do* need directory write
@@ -1665,6 +1677,9 @@ units carry `RestartPreventExitStatus=78`, so they stop instead of looping.
 
 - **FIFO intake** is seamless: the `.socket` holds the FIFO open across the
   swap, so the producer sees no gap.
+- **Socket intake** is seamless too: the `.socket` holds the listening socket,
+  and each connection is kept in systemd's file descriptor store across the
+  swap, its half-read record saved under `/run/timberfs/socket-intake`.
 - **Mount** is clean: `auto_unmount` tears the old FUSE session down, and systemd
   remounts on the new binary.
 - **Forward and OTLP intakes** are *not* seamless: unlike the FIFO, a `.socket`
