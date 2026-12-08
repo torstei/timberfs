@@ -52,7 +52,7 @@ _timberfs_commands() {
         'follower:manage the registered followers'
         'forward-intake:receive the Fluentd Forward protocol over TCP'
         'otlp-intake:receive OTLP/HTTP logs from OpenTelemetry senders'
-        'socket-intake:receive each systemd unit'\''s logs on one unix socket'
+        'socket-intake:receive each systemd unit'\''s or LXC container'\''s logs on one unix socket'
     )
     _describe -t commands 'timberfs subcommand' subcommands
 }

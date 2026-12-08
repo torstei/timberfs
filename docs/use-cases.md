@@ -216,8 +216,9 @@ stalls, dies or is upgraded badly, the worst it can do is fall behind.
 ## Give every service on a host a log without a unit per service
 
 `timberfs socket-intake` listens on one unix socket and writes each connection
-to the store of the systemd unit that made it. Granting a service is one file,
-which its package can ship:
+to the store of the systemd unit that made it, or of the LXC container it runs
+in. Granting a service is one file, which its package can ship; a container
+manager writes `/etc/timberfs/socket.d/lxc/<name>.conf` the same way:
 
 ```sh
 systemctl enable --now timberfs-socket.socket timberfs-socket.service
