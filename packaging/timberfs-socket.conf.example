@@ -5,10 +5,12 @@
 #
 #   /etc/timberfs/socket.conf                  defaults for every grant
 #   /etc/timberfs/socket.d/unit/<unit>.conf    one unit's grant
+#   /etc/timberfs/socket.d/lxc/<name>.conf     one LXC container's grant
 #
-# A unit with no grant file is refused. The directory is root's, so a file
-# existing is what lets that unit write; a package can ship one for its own
-# service, and removing it revokes the grant.
+# A peer with no grant file is refused. The directory is root's, so a file
+# existing is what lets that peer write; a package can ship one for its own
+# service, a container manager writes one per container, and removing it
+# revokes the grant.
 
 # --- /etc/timberfs/socket.conf ---------------------------------------------
 
@@ -68,3 +70,16 @@
 #DECLARE=index=true retain=365d
 #
 #[panic]
+
+# --- /etc/timberfs/socket.d/lxc/web01.conf ----------------------------------
+
+# Every process in the LXC container web01 (liblxc's name: Incus writes
+# <project>_<instance> outside the default project). It takes every key and
+# section a unit's grant takes, except %i; a store it does not name is
+# `web01`, and `web01-<channel>` for a section. Bind-mount /run/timberfs
+# into the container so it can reach the socket.
+#
+#DECLARE=index=true retain=30d app=web
+#
+#[access]
+#DECLARE=retain=7d app=web

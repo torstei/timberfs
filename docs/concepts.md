@@ -25,8 +25,8 @@ store. Everything else beside them is a sidecar.
 
 **bundle** — see **`.timber`**.
 
-**channel** — which of a unit's stores a `socket-intake` connection writes: a
-`[section]` of the unit's grant, named by `channel=` in the stream's
+**channel** — which of a peer's stores a `socket-intake` connection writes: a
+`[section]` of the peer's grant, named by `channel=` in the stream's
 `stream-start`. One per connection; a stream naming none writes the store the
 grant names before its first section. → `timberfs(1)` **socket-intake**, `timberfs-records(5)`
 
@@ -335,9 +335,10 @@ crash, `.bark` what you declared. Missing means scan, never a wrong answer.
 filesystem-block alignment stopped the cut short. Stock `zstd -dc` ignores it.
 
 **`socket-intake`** — one unix socket, `/run/timberfs/intake.sock`, for every
-service on a host. A connection is written to the store of the systemd unit
-that made it, read from its cgroup, and only a unit with a grant file in
-`/etc/timberfs/socket.d/unit/` may write. It reads the **records stream** only.
+service on a host and its LXC containers. A connection is written to the store
+of the systemd unit or LXC container that made it, read from its cgroup, and
+only a peer with a grant file in `/etc/timberfs/socket.d/unit/` or
+`socket.d/lxc/` may write. It reads the **records stream** only.
 A grant can list sections, each a **channel** with its own store, and a stream
 names its channel in its `stream-start`.
 → [deployment](deployment.md#every-producer-on-one-socket--timberfs-socketsocket--timberfs-socketservice),
