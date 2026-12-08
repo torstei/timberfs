@@ -780,7 +780,7 @@ pub fn identify(stream: &UnixStream) -> anyhow::Result<Peer> {
     // The pid was recorded at connect. A live pidfd says the cgroup just
     // read is still that process's, not a later one's with the same pid.
     if let Some(pidfd) = pidfd {
-        let alive = unsafe {
+        let rc = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 pidfd.as_raw_fd(),
@@ -788,9 +788,16 @@ pub fn identify(stream: &UnixStream) -> anyhow::Result<Peer> {
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
-        } == 0;
-        if !alive {
-            bail!("{who}: exited before its cgroup could be read");
+        };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                // Alive, but not ours to signal: another uid, when the
+                // intake is not root. The kernel finds the process first.
+                Some(libc::EPERM) => {}
+                Some(libc::ESRCH) => bail!("{who}: exited before its cgroup could be read"),
+                _ => bail!("{who}: could not confirm it is the process that connected: {e}"),
+            }
         }
     }
     peer_of_cgroup(&text).with_context(|| format!("{who}: runs in no unit and no LXC container"))
