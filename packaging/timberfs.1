@@ -2568,6 +2568,38 @@ inside it is still
 .BR user@1000.service .
 A peer that cannot be identified is refused, never guessed at.
 .PP
+.B An LXC container is a peer of its own.
+When that first segment below the slices is liblxc's payload cgroup,
+.BI lxc.payload. NAME\fR,
+the peer is the container
+.I NAME
+(letters, digits,
+.BR \- ,
+.B _
+and
+.BR . ,
+not starting with
+.BR . ,
+at most 250 bytes),
+whatever runs inside it or created the cgroup, and it is granted by
+.IB /etc/timberfs/socket.d/lxc/ NAME .conf\fR,
+which takes the keys and sections below. A store it leaves unnamed is
+.IR NAME ,
+and
+.IB NAME \- CHANNEL
+for a section;
+.B %i
+is refused. The name is liblxc's: Incus names an instance outside the
+default project
+.IB PROJECT _ INSTANCE\fR.
+A payload cgroup below a unit is that unit's, so an unprivileged container
+started under
+.BI user@ UID .service
+is that unit. Bind\-mount the directory
+.I /run/timberfs
+into the container, not the socket file. The intake must share the host's
+cgroup namespace.
+.PP
 .B The grant is a file.
 .IB /etc/timberfs/socket.d/unit/ UNIT .conf
 lets
@@ -2652,9 +2684,11 @@ is a literal
 .BR % .
 .PP
 .B One store takes one unit.
-A second unit routed to a store another unit writes is refused, and the
-unit that writes it is recorded in its manifest, so that holds across
-restarts and against any other intake. Keeping two grants from naming one
+A second unit routed to a store another unit writes is refused, and so is a
+unit routed to a container's store or the other way round. The writer is
+recorded in the store's manifest, as the unit's name or
+.BI lxc: NAME\fR,
+so that holds across restarts and against any other intake. Keeping two grants from naming one
 store is the operator's job; this is what they see when they get it wrong.
 Several connections from ONE unit (worker processes) share its store and are
 interleaved a whole record at a time.
@@ -3853,7 +3887,7 @@ typo is the set itself.
 is told per grant instead, by
 .B FOREST=
 or a store path in
-.IR /etc/timberfs/socket.d/unit/ UNIT .conf\fR.
+.IR /etc/timberfs/socket.d/ KIND / NAME .conf\fR.
 .PP
 .B \-\-into\-dir
 .I DIR
@@ -4176,7 +4210,9 @@ on
 .IR /run/timberfs/intake.sock :
 one socket and one process for every producer on the host, each connection
 written to the store its systemd unit is granted in
-.IB /etc/timberfs/socket.d/unit/ unit .conf\fR.
+.IB /etc/timberfs/socket.d/unit/ unit .conf\fR,
+or its LXC container in
+.IB /etc/timberfs/socket.d/lxc/ name .conf\fR.
 That replaces a
 .B timberfs\-log@
 pair, and its

@@ -905,10 +905,10 @@ enum Command {
         exit_on_upgrade: bool,
     },
     /// Receive log streams on one unix socket, each written to the store
-    /// of the systemd unit that sent it. A unit may write only when
-    /// /etc/timberfs/socket.d/unit/<UNIT>.conf grants it; that file says
-    /// which store and whether the stream is records or text. Shared
-    /// defaults are in /etc/timberfs/socket.conf.
+    /// of the systemd unit or LXC container that sent it. A peer may write
+    /// only when /etc/timberfs/socket.d/unit/<UNIT>.conf or
+    /// /etc/timberfs/socket.d/lxc/<CONTAINER>.conf grants it; that file
+    /// says which store. Shared defaults are in /etc/timberfs/socket.conf.
     #[command(name = "socket-intake")]
     SocketIntake {
         /// Where socket.conf and socket.d live

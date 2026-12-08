@@ -1,9 +1,13 @@
 # Systemd unit for the socket intake (see timberfs-socket.socket).
 #
 # One process for every producer: each connection is identified by the
-# systemd unit of the process that made it, and written to the store that
-# /etc/timberfs/socket.d/unit/<unit>.conf grants it. Shared defaults are in
-# /etc/timberfs/socket.conf. See `man timberfs`, socket-intake.
+# systemd unit or LXC container of the process that made it, and written to
+# the store that /etc/timberfs/socket.d/unit/<unit>.conf or
+# /etc/timberfs/socket.d/lxc/<container>.conf grants it. Shared defaults are
+# in /etc/timberfs/socket.conf. See `man timberfs`, socket-intake.
+#
+# A peer's cgroup is read as the host sees it, so do not give this service a
+# cgroup namespace of its own.
 #
 # Enable it with the .socket, so it is running before producers connect:
 #
@@ -30,6 +34,9 @@ StandardError=journal
 FileDescriptorStoreMax=4096
 NotifyAccess=main
 RuntimeDirectory=timberfs/socket-intake
+# It holds what peers sent, and /run/timberfs may be bind-mounted into a
+# container.
+RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
 
 # Owns /var/log/timberfs, where a grant that names a store creates it.

@@ -23,6 +23,7 @@ pass its own paths.
 /etc/timberfs/file.d/<set>.conf           a file intake's set: the files one system writes
 /etc/timberfs/socket.conf                 the socket intake's defaults for every grant
 /etc/timberfs/socket.d/unit/<unit>.conf   a unit's grant to write through the socket intake
+/etc/timberfs/socket.d/lxc/<name>.conf    an LXC container's grant, likewise
 
 /var/lib/timberfs/followers/<name>/       one directory per FOLLOWER (StateDirectory=),
                                           holding CONSUMER state — deliberately not
@@ -293,7 +294,8 @@ drop-in below).
 
 One unix socket, `/run/timberfs/intake.sock`, and one process for every
 producer on the host. Each connection is written to the store of the systemd
-unit that made it, and a unit may write only when a file grants it. A
+unit that made it, or of the LXC container it runs in (see *Containers*
+below), and a unit may write only when a file grants it. A
 producer writes a timberfs-records(5) stream, usually through its logging
 library; the intake reads no other format. For a records producer that replaces
 a `timberfs-log@` pair (a FIFO, a process and a `SocketGroup=` drop-in each)
@@ -314,7 +316,8 @@ another unit's cgroup without privilege, so a unit cannot write another
 unit's store. It is the unit, not the uid, because many units share `root` or
 `www-data`. The unit is resolved once per connection; a connection does not
 follow its process into another cgroup. A peer that cannot be identified is
-refused, never guessed at, and so is one outside any service unit.
+refused, never guessed at, and so is one outside any service unit or LXC
+container.
 
 ⚠ A cgroup can only be read while its process is alive. A producer that
 connects, writes and exits before its connection is accepted is refused, and
@@ -331,8 +334,8 @@ read as the new process.
 **The grant.** `/etc/timberfs/socket.d/unit/<unit>.conf`, named after the unit:
 no file, no access. The directory is root's, so a file existing is the access
 decision; a package can ship the grant for its own service, and removing it
-revokes it. Each subdirectory of `socket.d` is one kind of identity, so other
-kinds can sit beside `unit/` later. An instance `foo@bar.service` with no file
+revokes it. Each subdirectory of `socket.d` is one kind of identity: `unit/`
+here, `lxc/` for containers (below). An instance `foo@bar.service` with no file
 of its own uses the template's, `foo@.service.conf`. Grants are read per
 connection, so an edit needs no restart; a connection already open keeps the
 store it was given.
@@ -368,9 +371,10 @@ labels, and ships the grant beside it, and the intake opens what exists. A
 grant's `DECLARE` and `host`. An existing store keeps what it declares.
 
 **One store takes one unit,** though one unit may write several (see channels
-below). A second unit routed to a store another unit writes is refused. The
-unit is recorded in the store's manifest, so this holds across restarts and
-against the other intakes. Keeping two grants from naming one store is the
+below). A second unit routed to a store another unit writes is refused, and so
+is a unit routed to a container's store or the other way round. The writer is
+recorded in the store's manifest (`timberfs.routed_from`: the unit's name, or
+`lxc:<name>`), so this holds across restarts and against the other intakes. Keeping two grants from naming one store is the
 operator's job; the refusal is what they see when they get it wrong. Several
 connections from one unit (worker processes) share its store, interleaved a
 record at a time in arrival order. That is a change from a FIFO per producer,
@@ -408,13 +412,61 @@ before its grant lists them without losing what it writes. Channel names are
 letters, digits, `-` and `_`. The grant still decides which stores a unit
 reaches; a channel only picks one of them.
 
+**Containers: `socket.d/lxc/`.** A process in an LXC container (Incus, LXD,
+plain liblxc) has no unit of its own on the host. liblxc runs a container's
+processes in the cgroup `lxc.payload.<name>`, and when that is the first
+segment below the slices the peer is the container `<name>`, granted by
+`/etc/timberfs/socket.d/lxc/<name>.conf`. The container's own units and
+processes, wherever they sit inside it, are all that one peer. The grant takes
+every key a unit grant takes, sections included; a store left unnamed is
+`<name>`, and `<name>-<channel>` for a section. A container has no instance, so
+`%i` is refused in an `lxc/` grant.
+
+```ini
+# /etc/timberfs/socket.d/lxc/web01.conf
+DECLARE=index=true retain=30d app=web
+[access]
+```
+
+- **The name is liblxc's,** which is not always the manager's: Incus names a
+  container outside the default project `<project>_<instance>`, so `web01` in
+  project `shop` is granted by `lxc/shop_web01.conf`. A container name is
+  1 to 250 bytes of letters, digits, `-`, `_` and `.`, not starting with `.`; a
+  cgroup with any other name is refused when the peer is identified.
+  A host that renames liblxc's cgroups (`lxc.cgroup.dir.*`) gets refusals, not
+  misrouting.
+- **The cgroup's name decides.** Any `lxc.payload.<name>` cgroup directly
+  below the slices is a container's, whatever created it: a system unit named
+  `lxc.payload.web.service` is the container `web.service`. Only root can
+  create a cgroup there.
+- **Whatever manages the containers writes the grant** when it creates one and
+  removes it with the container. A container restarted under the same name
+  keeps its store; one created anew per deploy gets a store per deploy.
+- **Reaching the socket.** Bind-mount the directory `/run/timberfs` into the
+  container, not the socket file: a file bind-mount keeps pointing at the old
+  socket once `timberfs-socket.socket` is restarted. For Incus:
+  `incus config device add web01 timberfs disk source=/run/timberfs path=/run/timberfs`.
+  The socket is world-connectable, so the container's mapped uids can use it;
+  the grant decides what they write.
+- **Only the root counts.** A `lxc.payload.<name>` cgroup below a unit is that
+  unit's, as any cgroup a delegated unit creates is. An unprivileged container
+  that a user starts with liblxc runs under `user@<uid>.service`, so it is that
+  unit, not the container. This is what keeps an unprivileged process from
+  claiming a container's grant.
+- The intake reads a peer's cgroup as the host sees it, so it must not run in
+  a cgroup namespace of its own; the packaged unit does not.
+
+This is for records an application writes. What a container prints on its
+console (boot output, a dying process's last words) is
+`timberfs-incus.service`'s.
+
 **Restarts.** The `.socket` holds the listening socket, and the `.service`
 hands each accepted connection to systemd's file descriptor store
 (`FileDescriptorStoreMax=`, systemd 236 or later). A restart or an upgrade
 (exit 85) gets every connection back, with what the producer wrote meanwhile
 still in the socket, so a producer sees no `EPIPE`. A graceful stop also
 leaves each connection's half-read record in `/run/timberfs/socket-intake`
-for the next run. A crash can lose that half-read record, at most one per
+(mode 0700) for the next run. A crash can lose that half-read record, at most one per
 connection. A full `systemctl stop` closes the connections.
 
 **Isolation.** Every store has its own writer thread and a bounded queue. A
@@ -1602,8 +1654,8 @@ Generators must match or lag the timberfs they talk to, never lead it.
   (The Forward intake has no FIFO — it is a TCP listener, gated by the address
   it binds, not by filesystem permissions.)
 - **The socket intake's socket** is `0666`: any process may connect, and the
-  grant files in `/etc/timberfs/socket.d/unit/` decide which units may write and
-  where. The intake runs as root and creates the store directories it writes.
+  grant files in `/etc/timberfs/socket.d/unit/` and `socket.d/lxc/` decide which
+  units and containers may write and where. The intake runs as root and creates the store directories it writes.
 - **Readers vs. writers.** `query` and `info` are read-only — they need only
   read access to the store, not write access to its directory. `append`,
   `index`, `reindex` and `rotate` are writers and *do* need directory write

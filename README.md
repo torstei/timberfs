@@ -117,7 +117,7 @@ systemctl enable --now timberfs-file@exim
 **a3) One socket for every service** — `timberfs socket-intake` writes each
 connection on `/run/timberfs/intake.sock` to the store of the systemd unit that
 made it, and a unit writes only if `/etc/timberfs/socket.d/unit/<unit>.conf`
-grants it. The producer writes a timberfs-records(5) stream, which a logging
+grants it; an LXC container is granted the same way by `socket.d/lxc/<name>.conf`. The producer writes a timberfs-records(5) stream, which a logging
 library can do for it, and names a channel when one unit needs several stores:
 
 ```sh

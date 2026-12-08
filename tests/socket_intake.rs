@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use timberfs::socket_intake::{unit_of_cgroup, Unit};
+use timberfs::socket_intake::{peer_of_cgroup, Peer};
 
 struct Scratch(PathBuf);
 
@@ -27,16 +27,16 @@ impl Drop for Scratch {
     }
 }
 
-/// The unit this test runs in, or None where it runs in none (a bare
-/// container), which skips the test.
-fn own_unit() -> Option<Unit> {
-    unit_of_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+/// The unit or LXC container this test runs in, or None where it runs in
+/// neither, which skips the test.
+fn own_peer() -> Option<Peer> {
+    peer_of_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
 }
 
-fn grant(etc: &Path, unit: &str, text: &str) {
-    let dir = etc.join("socket.d").join("unit");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(format!("{unit}.conf")), text).unwrap();
+fn grant(etc: &Path, peer: &Peer, text: &str) {
+    let file = peer.grant_file(etc);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
 }
 
 struct Intake {
@@ -112,17 +112,13 @@ fn query(store: &Path) -> String {
 
 #[test]
 fn a_granted_unit_writes_its_store() {
-    let Some(unit) = own_unit() else {
-        eprintln!("skipped: this test runs in no systemd unit");
+    let Some(peer) = own_peer() else {
+        eprintln!("skipped: this test runs in no systemd unit or LXC container");
         return;
     };
     let dir = Scratch::new("granted");
     let store = dir.0.join("out").join("mine.log");
-    grant(
-        &dir.0,
-        &unit.name,
-        &format!("STORE_PATH={}\n", store.display()),
-    );
+    grant(&dir.0, &peer, &format!("STORE_PATH={}\n", store.display()));
     let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
     intake.send(&records(&["first\n", "second\n"]));
     intake.send(&records(&["third\n"]));
@@ -136,22 +132,18 @@ fn a_granted_unit_writes_its_store() {
         &std::fs::read_to_string(format!("{}.bark", store.display())).unwrap(),
     )
     .unwrap();
-    assert_eq!(bark["timberfs.routed_from"], unit.name.as_str());
+    assert_eq!(bark["timberfs.routed_from"], peer.id());
 }
 
 #[test]
 fn a_records_stream_lands_entry_by_entry() {
-    let Some(unit) = own_unit() else {
-        eprintln!("skipped: this test runs in no systemd unit");
+    let Some(peer) = own_peer() else {
+        eprintln!("skipped: this test runs in no systemd unit or LXC container");
         return;
     };
     let dir = Scratch::new("records");
     let store = dir.0.join("out").join("rec.log");
-    grant(
-        &dir.0,
-        &unit.name,
-        &format!("STORE_PATH={}\n", store.display()),
-    );
+    grant(&dir.0, &peer, &format!("STORE_PATH={}\n", store.display()));
     let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
     let mut stream = records(&["one\n", "two\n"]);
     stream.extend(b"\x1estream-end\0");
@@ -162,12 +154,12 @@ fn a_records_stream_lands_entry_by_entry() {
 
 #[test]
 fn a_unit_without_a_grant_is_refused_once() {
-    if own_unit().is_none() {
-        eprintln!("skipped: this test runs in no systemd unit");
+    if own_peer().is_none() {
+        eprintln!("skipped: this test runs in no systemd unit or LXC container");
         return;
     }
     let dir = Scratch::new("refused");
-    grant(&dir.0, "someone-else.service", "");
+    grant(&dir.0, &Peer::parse("someone-else.service").unwrap(), "");
     let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
     intake.send(&records(&["not mine\n"]));
     intake.send(&records(&["still not mine\n"]));
@@ -271,18 +263,14 @@ fn stop(child: Child) -> String {
 
 #[test]
 fn a_restart_loses_nothing_a_connection_sent() {
-    let Some(unit) = own_unit() else {
-        eprintln!("skipped: this test runs in no systemd unit");
+    let Some(peer) = own_peer() else {
+        eprintln!("skipped: this test runs in no systemd unit or LXC container");
         return;
     };
     let dir = Scratch::new("restart");
     let store = dir.0.join("out").join("kept.log");
     let state = dir.0.join("state");
-    grant(
-        &dir.0,
-        &unit.name,
-        &format!("STORE_PATH={}\n", store.display()),
-    );
+    grant(&dir.0, &peer, &format!("STORE_PATH={}\n", store.display()));
     let systemd = FakeSystemd::new(&dir.0);
     let listener = std::os::unix::net::UnixListener::bind(dir.0.join("intake.sock")).unwrap();
 
@@ -324,8 +312,8 @@ fn a_restart_loses_nothing_a_connection_sent() {
 
 #[test]
 fn a_channel_named_in_stream_start_survives_a_restart() {
-    let Some(unit) = own_unit() else {
-        eprintln!("skipped: this test runs in no systemd unit");
+    let Some(peer) = own_peer() else {
+        eprintln!("skipped: this test runs in no systemd unit or LXC container");
         return;
     };
     let dir = Scratch::new("channels");
@@ -333,7 +321,7 @@ fn a_channel_named_in_stream_start_survives_a_restart() {
     let state = dir.0.join("state");
     grant(
         &dir.0,
-        &unit.name,
+        &peer,
         &format!(
             "STORE_PATH={0}/main.log\n[audit]\nSTORE_PATH={0}/audit.log\n",
             out.display()

@@ -1,9 +1,11 @@
 # Systemd socket for the socket intake (see timberfs-socket.service).
 #
-# One unix socket for every producer on this host. Who may write, and into
-# which store, is decided per connection by the connecting process's systemd
-# unit and /etc/timberfs/socket.d/unit/<unit>.conf, not by this socket's
-# mode — so it is world-connectable, and a unit without a grant is refused.
+# One unix socket for every producer on this host, and in its LXC containers
+# when /run/timberfs is bind-mounted into them. Who may write, and into which
+# store, is decided per connection by the connecting process's identity (its
+# systemd unit, or its LXC container) and its grant in /etc/timberfs/socket.d,
+# not by this socket's mode — so it is world-connectable, and a peer without
+# a grant is refused.
 #
 #   systemctl enable --now timberfs-socket.socket timberfs-socket.service
 #

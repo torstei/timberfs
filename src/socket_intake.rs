@@ -1,12 +1,11 @@
 //! The socket intake: one unix socket, every connecting peer routed to its
-//! store by the systemd unit it runs in.
+//! store by its identity: the systemd unit it runs in, or the LXC container.
 //!
-//! The access list is `/etc/timberfs/socket.d/unit/<unit>.conf`: a unit with
-//! no file is refused. Each subdirectory of `socket.d` is one kind of peer
-//! identity, so another kind (a uid, say) can be added beside it. Shared
-//! defaults live in `/etc/timberfs/socket.conf`.
+//! The access list is `/etc/timberfs/socket.d/<kind>/<name>.conf`, one
+//! subdirectory per kind of identity (`unit/`, `lxc/`): a peer with no file
+//! is refused. Shared defaults live in `/etc/timberfs/socket.conf`.
 //!
-//! See issue #216 for the design.
+//! See issues #216 and #221 for the design.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -28,6 +27,12 @@ pub const DEFAULTS_FILE: &str = "socket.conf";
 pub const CONF_DIR: &str = "socket.d";
 /// Grants keyed by the peer's systemd unit.
 pub const UNIT_DIR: &str = "unit";
+/// Grants keyed by the peer's LXC container.
+pub const LXC_DIR: &str = "lxc";
+
+/// liblxc's name for the cgroup a container's processes run in, followed
+/// by the container's name.
+const LXC_PAYLOAD: &str = "lxc.payload.";
 
 const STORE: &str = "STORE";
 const FOREST: &str = "FOREST";
@@ -62,6 +67,8 @@ const UNIT_TYPES: &[&str] = &[
 ];
 
 const UNIT_NAME_MAX: usize = 255;
+/// A file name's 255 bytes, less the grant file's `.conf`.
+const LXC_NAME_MAX: usize = 255 - ".conf".len();
 
 /// A systemd unit name, checked against systemd's own rules so it is safe
 /// to build a file name from.
@@ -134,12 +141,96 @@ impl Unit {
     }
 }
 
-/// The unit a process belongs to, from the text of `/proc/<pid>/cgroup`.
+/// Who is at the other end of a connection: what its grant is keyed by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Peer {
+    Unit(Unit),
+    /// An LXC container, by liblxc's name for it.
+    Lxc(String),
+}
+
+impl From<Unit> for Peer {
+    fn from(unit: Unit) -> Peer {
+        Peer::Unit(unit)
+    }
+}
+
+impl Peer {
+    /// A container name names its grant file and its default store, so it
+    /// holds no '/' and does not start with '.'.
+    pub fn lxc(name: &str) -> anyhow::Result<Peer> {
+        if name.is_empty() || name.len() > LXC_NAME_MAX {
+            bail!("{name:?} is not a container name: it must be 1 to {LXC_NAME_MAX} bytes");
+        }
+        if name.starts_with('.') {
+            bail!("{name:?} is not a container name: it starts with '.'");
+        }
+        if let Some(bad) = name
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        {
+            bail!("{name:?} is not a container name: {bad:?} is not allowed in one");
+        }
+        Ok(Peer::Lxc(name.to_string()))
+    }
+
+    /// The inverse of [`Peer::id`].
+    pub fn parse(id: &str) -> anyhow::Result<Peer> {
+        match id.strip_prefix("lxc:") {
+            Some(name) => Peer::lxc(name),
+            None => Unit::parse(id).map(Peer::Unit),
+        }
+    }
+
+    /// The unit's name, or `lxc:<name>`: how the peer is named in messages
+    /// and in the manifest of the store it writes.
+    pub fn id(&self) -> String {
+        match self {
+            Peer::Unit(u) => u.name.clone(),
+            Peer::Lxc(name) => format!("lxc:{name}"),
+        }
+    }
+
+    /// The default store name.
+    fn stem(&self) -> String {
+        match self {
+            Peer::Unit(u) => u.stem(),
+            Peer::Lxc(name) => name.clone(),
+        }
+    }
+
+    /// What `%i` expands to.
+    fn instance(&self) -> Option<&str> {
+        match self {
+            Peer::Unit(u) => u.instance(),
+            Peer::Lxc(_) => None,
+        }
+    }
+
+    /// The peer's own grant file.
+    pub fn grant_file(&self, etc: &Path) -> PathBuf {
+        let dir = etc.join(CONF_DIR);
+        match self {
+            Peer::Unit(u) => dir.join(UNIT_DIR).join(format!("{}.conf", u.name)),
+            Peer::Lxc(name) => dir.join(LXC_DIR).join(format!("{name}.conf")),
+        }
+    }
+}
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.id())
+    }
+}
+
+/// The peer a process is, from the text of `/proc/<pid>/cgroup`.
 ///
-/// It is the first unit below the slices, as systemd's `cg_path_get_unit`
-/// reads it, never the last path component: a unit with delegation can
-/// create child cgroups of any name, including another unit's.
-pub fn unit_of_cgroup(text: &str) -> Option<Unit> {
+/// It is read from the first segment below the slices, as systemd's
+/// `cg_path_get_unit` reads a unit, never the last path component: a unit
+/// with delegation can create child cgroups of any name, including another
+/// unit's or a container's. That segment is a container's when it is
+/// liblxc's payload cgroup, and must otherwise be a unit.
+pub fn peer_of_cgroup(text: &str) -> Option<Peer> {
     let mut unified = None;
     let mut named = None;
     for line in text.lines() {
@@ -156,14 +247,19 @@ pub fn unit_of_cgroup(text: &str) -> Option<Unit> {
     }
     // On a hybrid host both are present and agree; the named hierarchy is
     // the one systemd keeps on a v1-only host.
-    unit_of_cgroup_path(named.or(unified)?)
+    peer_of_cgroup_path(named.or(unified)?)
 }
 
-fn unit_of_cgroup_path(path: &str) -> Option<Unit> {
+fn peer_of_cgroup_path(path: &str) -> Option<Peer> {
     let first = path
         .split('/')
         .filter(|c| !c.is_empty())
-        .find(|c| !c.ends_with(".slice"))?;
+        // A container may be named `foo.slice`.
+        .find(|c| c.starts_with(LXC_PAYLOAD) || !c.ends_with(".slice"))?;
+    // Before the unit parse: `lxc.payload.service` is a valid unit name.
+    if let Some(name) = first.strip_prefix(LXC_PAYLOAD) {
+        return Peer::lxc(name).ok();
+    }
     // cgroup v1 escapes a name that could collide with a kernel file by
     // prefixing '_'.
     let name = first.strip_prefix('_').unwrap_or(first);
@@ -171,7 +267,7 @@ fn unit_of_cgroup_path(path: &str) -> Option<Unit> {
     if unit.is_template() || unit.suffix == "slice" {
         return None;
     }
-    Some(unit)
+    Some(Peer::Unit(unit))
 }
 
 /// What `socket.conf` declares for every grant.
@@ -197,7 +293,7 @@ pub enum Locate {
     },
 }
 
-/// The store one channel of a unit writes: a section of its file, or the
+/// The store one channel of a peer writes: a section of its file, or the
 /// preamble, merged with what it inherits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
@@ -207,7 +303,7 @@ pub struct Grant {
     pub channel: Option<String>,
 }
 
-/// One unit's grant file.
+/// One peer's grant file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantFile {
     /// What a connection naming no channel writes.
@@ -291,11 +387,11 @@ fn key_values<'a>(
         let (key, value) = (key.trim(), value.trim());
         if !allowed.contains(&key) {
             if key == FALLBACK {
-                bail!("line {line}: {FALLBACK} belongs in a unit file's preamble, before its first section");
+                bail!("line {line}: {FALLBACK} belongs in a grant file's preamble, before its first section");
             }
             if GRANT_KEYS.contains(&key) {
                 bail!(
-                    "line {line}: {key} names one unit's store, so it belongs in that unit's file"
+                    "line {line}: {key} names one peer's store, so it belongs in that peer's grant file"
                 );
             }
             bail!(
@@ -333,7 +429,7 @@ fn check_specifiers(value: &str, templated: bool, line: usize) -> anyhow::Result
             Some('%') => {}
             Some('i') if templated => {}
             Some('i') => bail!(
-                "line {line}: %i is the unit's instance, and only a file for a template \
+                "line {line}: %i is a unit's instance, and only a unit file for a template \
                  or an instance (a name with '@') has one"
             ),
             Some(other) => {
@@ -348,7 +444,7 @@ fn check_specifiers(value: &str, templated: bool, line: usize) -> anyhow::Result
 pub fn parse_defaults(text: &str) -> anyhow::Result<Defaults> {
     let (lines, sections) = split_sections(text)?;
     if let Some((name, line, _)) = sections.first() {
-        bail!("line {line}: [{name}] — sections belong in a unit's file");
+        bail!("line {line}: [{name}] — sections belong in a grant file");
     }
     let mut d = Defaults::default();
     for (line, key, value) in key_values(&lines, DEFAULT_KEYS)? {
@@ -506,7 +602,7 @@ fn check_store_name(name: &str) -> anyhow::Result<()> {
 
 /// Expand `%i` and `%%`. The instance is systemd's escaped form, which
 /// never contains '/'.
-fn expand(value: &str, unit: &Unit) -> anyhow::Result<String> {
+fn expand(value: &str, peer: &Peer) -> anyhow::Result<String> {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
@@ -516,9 +612,9 @@ fn expand(value: &str, unit: &Unit) -> anyhow::Result<String> {
         }
         match chars.next() {
             Some('%') => out.push('%'),
-            Some('i') => match unit.instance() {
+            Some('i') => match peer.instance() {
                 Some(i) => out.push_str(i),
-                None => bail!("{} has no instance for %i", unit.name),
+                None => bail!("{peer} has no instance for %i"),
             },
             other => bail!(
                 "unexpected specifier %{}",
@@ -529,19 +625,24 @@ fn expand(value: &str, unit: &Unit) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// The grant file for `unit`: its own, else its template's. None when
-/// neither exists, which refuses the unit.
-pub fn find_grant(etc: &Path, unit: &Unit) -> anyhow::Result<Option<GrantFile>> {
+/// The grant file for `peer`: its own, else (for a unit) its template's.
+/// None when neither exists, which refuses the peer.
+pub fn find_grant(etc: &Path, peer: &Peer) -> anyhow::Result<Option<GrantFile>> {
     let defaults = load_defaults(etc)?;
-    let candidates = std::iter::once(unit.name.clone()).chain(unit.template());
-    for name in candidates {
-        let file = etc
-            .join(CONF_DIR)
-            .join(UNIT_DIR)
-            .join(format!("{name}.conf"));
+    let mut candidates = vec![(peer.grant_file(etc), false)];
+    if let Peer::Unit(unit) = peer {
+        candidates[0].1 = unit.instance().is_some();
+        if let Some(template) = unit.template() {
+            let file = etc
+                .join(CONF_DIR)
+                .join(UNIT_DIR)
+                .join(format!("{template}.conf"));
+            candidates.push((file, true));
+        }
+    }
+    for (file, templated) in candidates {
         match std::fs::read_to_string(&file) {
             Ok(text) => {
-                let templated = name.contains('@');
                 return parse_grant(&text, templated, &defaults)
                     .with_context(|| format!("in {}", file.display()))
                     .map(Some);
@@ -562,7 +663,7 @@ pub fn load_defaults(etc: &Path) -> anyhow::Result<Defaults> {
     }
 }
 
-/// A grant resolved for one unit: the store it writes.
+/// A grant resolved for one peer: the store it writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub dir: PathBuf,
@@ -579,11 +680,11 @@ impl Target {
     }
 }
 
-/// Resolve `grant` for `unit`. `forest_dir` maps a forest name to its
+/// Resolve `grant` for `peer`. `forest_dir` maps a forest name to its
 /// directory.
 pub fn resolve(
     grant: &Grant,
-    unit: &Unit,
+    peer: &Peer,
     forest_dir: impl Fn(&str) -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<Target> {
     let target = |dir: PathBuf, name: String, may_create: bool| Target {
@@ -595,16 +696,16 @@ pub fn resolve(
     match &grant.locate {
         Locate::Named { forest, store } => {
             let store = match (store, &grant.channel) {
-                (Some(s), _) => expand(s, unit)?,
-                (None, None) => unit.stem(),
-                (None, Some(channel)) => format!("{}-{channel}", unit.stem()),
+                (Some(s), _) => expand(s, peer)?,
+                (None, None) => peer.stem(),
+                (None, Some(channel)) => format!("{}-{channel}", peer.stem()),
             };
             check_store_name(&store)?;
             let dir = forest_dir(forest)?.join(&store);
             Ok(target(dir, format!("{store}.log"), true))
         }
         Locate::Path(p) => {
-            let path = PathBuf::from(expand(p, unit)?);
+            let path = PathBuf::from(expand(p, peer)?);
             if path
                 .components()
                 .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -619,7 +720,7 @@ pub fn resolve(
             Ok(target(dir, name, true))
         }
         Locate::Select { forest, selector } => {
-            let expr = expand(selector, unit)?;
+            let expr = expand(selector, peer)?;
             let sel = crate::select::Selector::parse(&expr)?;
             let dir = forest_dir(forest)?;
             let mut hits = crate::select::resolve(std::slice::from_ref(&dir), &sel);
@@ -655,8 +756,8 @@ const MAX_ENTRY: usize = 64 << 20;
 /// How long a graceful stop waits for connections to save their state.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// The unit of the process at the other end of `stream`.
-pub fn identify(stream: &UnixStream) -> anyhow::Result<Unit> {
+/// The identity of the process at the other end of `stream`.
+pub fn identify(stream: &UnixStream) -> anyhow::Result<Peer> {
     let fd = stream.as_raw_fd();
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -689,10 +790,10 @@ pub fn identify(stream: &UnixStream) -> anyhow::Result<Unit> {
             )
         } == 0;
         if !alive {
-            bail!("{who}: exited before its unit could be read");
+            bail!("{who}: exited before its cgroup could be read");
         }
     }
-    unit_of_cgroup(&text).with_context(|| format!("{who}: runs in no unit"))
+    peer_of_cgroup(&text).with_context(|| format!("{who}: runs in no unit and no LXC container"))
 }
 
 /// The peer's pidfd, on a kernel that has `SO_PEERPIDFD` (6.5+).
@@ -724,13 +825,14 @@ enum Msg {
 /// One open store: its writer runs on its own thread, so a slow store
 /// holds up only the connections writing it.
 struct Lane {
-    unit: String,
+    /// The [`Peer::id`] writing it.
+    peer: String,
     tx: SyncSender<Msg>,
     thread: thread::JoinHandle<()>,
 }
 
 pub type ForestDir = Box<dyn Fn(&str) -> anyhow::Result<PathBuf> + Send + Sync>;
-pub type Identify = Box<dyn Fn(&UnixStream) -> anyhow::Result<Unit> + Send + Sync>;
+pub type Identify = Box<dyn Fn(&UnixStream) -> anyhow::Result<Peer> + Send + Sync>;
 
 pub struct Server {
     etc: PathBuf,
@@ -794,33 +896,31 @@ impl Server {
             .as_deref()
             .and_then(parse_fdname)
             .unwrap_or_default();
-        let unit = match named.map_or_else(|| (self.identify)(&conn), Ok) {
-            Ok(u) => u,
+        let peer = match named.map_or_else(|| (self.identify)(&conn), Ok) {
+            Ok(p) => p,
             Err(e) => {
                 self.forget(restored.as_deref());
                 self.refuse("unidentified", format!("refusing a peer: {e:#}"));
                 return;
             }
         };
-        let file = match find_grant(&self.etc, &unit) {
+        let id = peer.id();
+        let file = match find_grant(&self.etc, &peer) {
             Ok(Some(file)) => file,
             Ok(None) => {
                 self.forget(restored.as_deref());
-                let path = self.etc.join(CONF_DIR).join(UNIT_DIR);
-                let path = path.join(format!("{}.conf", unit.name));
                 self.refuse(
-                    &unit.name,
+                    &id,
                     format!(
-                        "refusing {}: no grant — {} does not exist",
-                        unit.name,
-                        path.display()
+                        "refusing {id}: no grant — {} does not exist",
+                        peer.grant_file(&self.etc).display()
                     ),
                 );
                 return;
             }
             Err(e) => {
                 self.forget(restored.as_deref());
-                self.refuse(&unit.name, format!("refusing {}: {e:#}", unit.name));
+                self.refuse(&id, format!("refusing {id}: {e:#}"));
                 return;
             }
         };
@@ -838,24 +938,23 @@ impl Server {
             Ok(Opening::NotRecords) => {
                 self.forget(restored.as_deref());
                 self.refuse(
-                    &unit.name,
+                    &id,
                     format!(
-                        "refusing {}: not a timberfs-records(5) stream, the only format \
-                         this intake reads",
-                        unit.name
+                        "refusing {id}: not a timberfs-records(5) stream, the only format \
+                         this intake reads"
                     ),
                 );
                 return;
             }
             Ok(Opening::Stopping) => {
                 // Not routed yet: the next run reads the opening again.
-                let fdname = restored.or_else(|| self.store_fd(&conn, &unit, channel.as_deref()));
-                self.save_pending(fdname.as_deref(), &pending, &unit);
+                let fdname = restored.or_else(|| self.store_fd(&conn, &peer, channel.as_deref()));
+                self.save_pending(fdname.as_deref(), &pending, &peer);
                 return;
             }
             Err(e) => {
                 self.forget(restored.as_deref());
-                crate::warning!("timberfs: socket intake: {}: {e:#}", unit.name);
+                crate::warning!("timberfs: socket intake: {id}: {e:#}");
                 return;
             }
         };
@@ -863,8 +962,8 @@ impl Server {
             channel = from_stream;
         }
         let who = match &channel {
-            None => unit.name.clone(),
-            Some(c) => format!("{} channel {c}", unit.name),
+            None => id.clone(),
+            Some(c) => format!("{id} channel {c}"),
         };
         let grant = match self.grant_for(&file, channel.as_deref()) {
             Ok(g) => g,
@@ -874,7 +973,7 @@ impl Server {
                 return;
             }
         };
-        let tx = match self.route(&unit, grant) {
+        let tx = match self.route(&peer, grant) {
             Ok(tx) => tx,
             Err(e) => {
                 self.forget(restored.as_deref());
@@ -884,14 +983,14 @@ impl Server {
         };
         self.refused.lock().unwrap().remove(&who);
 
-        let fdname = restored.or_else(|| self.store_fd(&conn, &unit, channel.as_deref()));
+        let fdname = restored.or_else(|| self.store_fd(&conn, &peer, channel.as_deref()));
         let mut pump = Pump {
             pending,
             started: false,
         };
         match self.pump(&conn, &mut pump, &tx) {
             Ok(Ended::Eof) => self.forget(fdname.as_deref()),
-            Ok(Ended::Stopping) => self.save_pending(fdname.as_deref(), &pump.pending, &unit),
+            Ok(Ended::Stopping) => self.save_pending(fdname.as_deref(), &pump.pending, &peer),
             Err(e) => {
                 self.forget(fdname.as_deref());
                 crate::warning!("timberfs: socket intake: {who}: {e:#}");
@@ -996,7 +1095,7 @@ impl Server {
     }
 
     /// Leave a stopping connection's unparsed bytes for the next run.
-    fn save_pending(&self, fdname: Option<&str>, pending: &[u8], unit: &Unit) {
+    fn save_pending(&self, fdname: Option<&str>, pending: &[u8], peer: &Peer) {
         let Some(file) = fdname.and_then(|n| self.pending_file(n)) else {
             return;
         };
@@ -1005,8 +1104,7 @@ impl Server {
         }
         if let Err(e) = std::fs::write(&file, pending) {
             crate::warning!(
-                "timberfs: socket intake: {}: saving {} unread bytes to {}: {e}",
-                unit.name,
+                "timberfs: socket intake: {peer}: saving {} unread bytes to {}: {e}",
                 pending.len(),
                 file.display()
             );
@@ -1018,11 +1116,11 @@ impl Server {
     }
 
     /// Hand the connection to the fd store, named so a later run knows
-    /// its unit and channel without asking the peer.
-    fn store_fd(&self, conn: &UnixStream, unit: &Unit, channel: Option<&str>) -> Option<String> {
+    /// its peer and channel without asking the peer.
+    fn store_fd(&self, conn: &UnixStream, peer: &Peer, channel: Option<&str>) -> Option<String> {
         let store = self.fdstore.as_ref()?;
         let n = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let name = fdname(self.epoch, n, unit, channel);
+        let name = fdname(self.epoch, n, peer, channel);
         match store.add(conn.as_raw_fd(), &name) {
             Ok(()) => Some(name),
             Err(e) => {
@@ -1061,18 +1159,19 @@ impl Server {
         }
     }
 
-    /// The queue of the store `grant` gives `unit`, opening the store if
+    /// The queue of the store `grant` gives `peer`, opening the store if
     /// this is its first connection.
-    fn route(&self, unit: &Unit, grant: &Grant) -> anyhow::Result<SyncSender<Msg>> {
-        let target = resolve(grant, unit, &self.forest_dir)?;
+    fn route(&self, peer: &Peer, grant: &Grant) -> anyhow::Result<SyncSender<Msg>> {
+        let target = resolve(grant, peer, &self.forest_dir)?;
         let path = target.path();
+        let id = peer.id();
         let mut lanes = self.lanes.lock().unwrap();
         if let Some(lane) = lanes.get(&path) {
-            if lane.unit != unit.name {
+            if lane.peer != id {
                 bail!(
-                    "{} is written by {}, and one store takes one unit",
+                    "{} is written by {}, and one store takes one writer",
                     path.display(),
-                    lane.unit
+                    lane.peer
                 );
             }
             return Ok(lane.tx.clone());
@@ -1085,18 +1184,14 @@ impl Server {
                 crate::append::say(e.notices);
                 anyhow::anyhow!("{}: {}", path.display(), e.reason)
             })?;
-        claim(&target.dir, &target.name, &unit.name)?;
-        crate::note!(
-            "timberfs: socket intake: {} writes {}",
-            unit.name,
-            path.display()
-        );
+        claim(&target.dir, &target.name, &id)?;
+        crate::note!("timberfs: socket intake: {id} writes {}", path.display());
         let (tx, rx) = sync_channel(LANE_DEPTH);
         let thread = thread::spawn(move || run_lane(writer, rx));
         lanes.insert(
             path,
             Lane {
-                unit: unit.name.clone(),
+                peer: id,
                 tx: tx.clone(),
                 thread,
             },
@@ -1137,12 +1232,13 @@ impl Server {
     }
 }
 
-/// One store takes one unit. Recorded in the manifest, so it holds across
-/// restarts and against any other intake routing into the same store.
-fn claim(dir: &Path, name: &str, unit: &str) -> anyhow::Result<()> {
+/// One store takes one writer, recorded by its [`Peer::id`] in the manifest,
+/// so it holds across restarts and against any other intake routing into
+/// the same store.
+fn claim(dir: &Path, name: &str, peer: &str) -> anyhow::Result<()> {
     let mut map = crate::bark::load(dir, name).unwrap_or_default();
     match map.get(crate::bark::ROUTED_FROM).and_then(|v| v.as_str()) {
-        Some(held) if held == unit => Ok(()),
+        Some(held) if held == peer => Ok(()),
         Some(held) => bail!(
             "{} is written by {held:?}, and one store takes one source",
             dir.join(name).display()
@@ -1150,7 +1246,7 @@ fn claim(dir: &Path, name: &str, unit: &str) -> anyhow::Result<()> {
         None => {
             map.insert(
                 crate::bark::ROUTED_FROM.to_string(),
-                serde_json::Value::String(unit.to_string()),
+                serde_json::Value::String(peer.to_string()),
             );
             crate::bark::save(dir, name, &map)
         }
@@ -1374,24 +1470,30 @@ fn stream_channel(buf: &[u8]) -> Option<Option<String>> {
     )
 }
 
-/// `c<epoch>.<n>-<unit>+<channel>`: the ':' a unit may hold but an fd name
-/// may not is written `%3a`, and `+<channel>` is there when the connection
-/// has one.
-fn fdname(epoch: u64, n: usize, unit: &Unit, channel: Option<&str>) -> String {
+/// `c<epoch>.<n>-<unit>+<channel>` for a unit, `c<epoch>.<n>=lxc.<name>`
+/// for a container: '=' is in no unit name. The ':' a unit may hold but an
+/// fd name may not is written `%3a`, and `+<channel>` is there when the
+/// connection has one. The name is also a file name in the state directory,
+/// so it holds no '/'.
+fn fdname(epoch: u64, n: usize, peer: &Peer, channel: Option<&str>) -> String {
     let id = format!("c{epoch:x}.{n}");
     let channel = channel.map(|c| format!("+{c}")).unwrap_or_default();
-    let name = format!("{id}-{}{channel}", unit.name.replace(':', "%3a"));
+    let who = match peer {
+        Peer::Unit(u) => format!("-{}", u.name.replace(':', "%3a")),
+        Peer::Lxc(name) => format!("=lxc.{name}"),
+    };
+    let name = format!("{id}{who}{channel}");
     if name.len() <= FDNAME_MAX {
         name
     } else {
-        // Too long to carry the unit: a restart asks the peer again.
+        // Too long to carry the peer: a restart asks the peer again.
         format!("{id}{channel}")
     }
 }
 
-/// The unit and channel an fd name carries; None when it does not name a
+/// The peer and channel an fd name carries; None when it does not name a
 /// connection.
-fn parse_fdname(name: &str) -> Option<(Option<Unit>, Option<String>)> {
+fn parse_fdname(name: &str) -> Option<(Option<Peer>, Option<String>)> {
     let rest = name.strip_prefix('c')?;
     let (epoch, _) = rest.split_once('.')?;
     if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1401,10 +1503,17 @@ fn parse_fdname(name: &str) -> Option<(Option<Unit>, Option<String>)> {
         Some((r, c)) if check_channel(c).is_ok() => (r, Some(c.to_string())),
         _ => (rest, None),
     };
-    let unit = rest
-        .split_once('-')
-        .and_then(|(_, u)| Unit::parse(&u.replace("%3a", ":")).ok());
-    Some((unit, channel))
+    let peer = match rest.find(['-', '=']).map(|i| rest.split_at(i)) {
+        Some((_, who)) => match who.strip_prefix("=lxc.") {
+            Some(name) => Peer::lxc(name).ok(),
+            None => who
+                .strip_prefix('-')
+                .and_then(|u| Unit::parse(&u.replace("%3a", ":")).ok())
+                .map(Peer::Unit),
+        },
+        None => None,
+    };
+    Some((peer, channel))
 }
 
 const FDNAME_MAX: usize = 255;
@@ -1589,7 +1698,7 @@ pub fn cmd_socket_intake(opts: &RunOpts) -> anyhow::Result<()> {
     }
     crate::note!(
         "timberfs: socket intake: granting from {}{}",
-        opts.etc.join(CONF_DIR).join(UNIT_DIR).display(),
+        opts.etc.join(CONF_DIR).display(),
         match passed.connections.len() {
             0 => String::new(),
             n => format!(", resuming {n} connection(s)"),
@@ -1636,6 +1745,14 @@ mod tests {
         Unit::parse(name).unwrap()
     }
 
+    fn peer(id: &str) -> Peer {
+        Peer::parse(id).unwrap()
+    }
+
+    fn id_of(cgroup: &str) -> Option<String> {
+        peer_of_cgroup(cgroup).map(|p| p.id())
+    }
+
     #[test]
     fn unit_names_follow_systemds_rules() {
         for good in [
@@ -1675,19 +1792,19 @@ mod tests {
     #[test]
     fn the_unit_is_the_first_below_the_slices() {
         let v2 = "0::/system.slice/nginx.service\n";
-        assert_eq!(unit_of_cgroup(v2).unwrap().name, "nginx.service");
+        assert_eq!(id_of(v2).unwrap(), "nginx.service");
 
         let nested = "0::/system.slice/app.slice/checkout.service/worker\n";
-        assert_eq!(unit_of_cgroup(nested).unwrap().name, "checkout.service");
+        assert_eq!(id_of(nested).unwrap(), "checkout.service");
     }
 
     #[test]
     fn a_unit_named_inside_a_delegated_subtree_is_not_that_unit() {
         let spoof = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/checkout.service\n";
-        assert_eq!(unit_of_cgroup(spoof).unwrap().name, "user@1000.service");
+        assert_eq!(id_of(spoof).unwrap(), "user@1000.service");
 
         let container = "0::/system.slice/lxc.service/lxc.payload/system.slice/checkout.service\n";
-        assert_eq!(unit_of_cgroup(container).unwrap().name, "lxc.service");
+        assert_eq!(id_of(container).unwrap(), "lxc.service");
     }
 
     #[test]
@@ -1695,9 +1812,61 @@ mod tests {
         let v1 = "12:pids:/system.slice/nginx.service\n\
                   3:cpu,cpuacct:/\n\
                   1:name=systemd:/system.slice/nginx.service\n";
-        assert_eq!(unit_of_cgroup(v1).unwrap().name, "nginx.service");
+        assert_eq!(id_of(v1).unwrap(), "nginx.service");
         let escaped = "1:name=systemd:/system.slice/_cpu.service\n";
-        assert_eq!(unit_of_cgroup(escaped).unwrap().name, "cpu.service");
+        assert_eq!(id_of(escaped).unwrap(), "cpu.service");
+    }
+
+    #[test]
+    fn a_container_is_its_payload_cgroup() {
+        let id = |c: &str| id_of(c).unwrap_or_else(|| panic!("{c:?} resolves to nothing"));
+        assert_eq!(
+            id("0::/lxc.payload.web01/system.slice/nginx.service\n"),
+            "lxc:web01"
+        );
+        assert_eq!(id("0::/lxc.payload.proj_web01\n"), "lxc:proj_web01");
+        assert_eq!(id("0::/machine.slice/lxc.payload.x/init.scope\n"), "lxc:x");
+        assert_eq!(
+            id("1:name=systemd:/lxc.payload.web01/init.scope\n"),
+            "lxc:web01"
+        );
+        // A valid unit name, but the prefix decides first.
+        assert_eq!(id("0::/lxc.payload.service\n"), "lxc:service");
+        assert_eq!(id("0::/lxc.payload.web.prod/init.scope\n"), "lxc:web.prod");
+        assert_eq!(
+            id("0::/lxc.payload.foo.slice/init.scope\n"),
+            "lxc:foo.slice"
+        );
+        // Whatever made the cgroup, its name says container.
+        assert_eq!(
+            id("0::/system.slice/lxc.payload.web.service\n"),
+            "lxc:web.service"
+        );
+    }
+
+    #[test]
+    fn a_container_named_below_a_unit_is_that_unit() {
+        let delegated = "0::/system.slice/lxc.service/lxc.payload.victim/init.scope\n";
+        assert_eq!(id_of(delegated).unwrap(), "lxc.service");
+        let unprivileged = "0::/user.slice/user-1000.slice/user@1000.service/lxc.payload.victim\n";
+        assert_eq!(id_of(unprivileged).unwrap(), "user@1000.service");
+    }
+
+    #[test]
+    fn a_container_name_that_cannot_be_a_file_name_is_refused() {
+        for text in [
+            "0::/lxc.payload.\n",
+            "0::/lxc.payload.a b\n",
+            "0::/lxc.payload.a:b\n",
+            "0::/lxc.payload..hidden\n",
+            "0::/lxc.payload..\n",
+        ] {
+            assert_eq!(peer_of_cgroup(text), None, "{text:?}");
+        }
+        assert!(Peer::parse("lxc:a/b").is_err());
+        assert!(Peer::parse("lxc:a+b").is_err());
+        assert!(Peer::parse(&format!("lxc:{}", "a".repeat(250))).is_ok());
+        assert!(Peer::parse(&format!("lxc:{}", "a".repeat(251))).is_err());
     }
 
     #[test]
@@ -1709,12 +1878,9 @@ mod tests {
             "0::/system.slice/not a unit\n",
             "0::/system.slice/foo@.service\n",
         ] {
-            assert_eq!(unit_of_cgroup(text), None, "{text:?}");
+            assert_eq!(peer_of_cgroup(text), None, "{text:?}");
         }
-        assert_eq!(
-            unit_of_cgroup("0::/init.scope\n").unwrap().name,
-            "init.scope"
-        );
+        assert_eq!(id_of("0::/init.scope\n").unwrap(), "init.scope");
     }
 
     fn main_grant(text: &str, templated: bool, d: &Defaults) -> anyhow::Result<Grant> {
@@ -1779,14 +1945,14 @@ mod tests {
             ("FORMAT=records\n", "unknown key"),
             ("SELECT=[a=b\n", "SELECT"),
             ("STORE=foo-%I\n", "%I is not"),
-            ("STORE=foo-%i\n", "only a file for a template"),
+            ("STORE=foo-%i\n", "only a unit file for a template"),
             ("nonsense\n", "KEY=VALUE"),
         ] {
             let err = format!("{:#}", grant(text).unwrap_err());
             assert!(err.contains(says), "{text:?}: {err}");
         }
         let err = parse_defaults("STORE=x\n").unwrap_err().to_string();
-        assert!(err.contains("belongs in that unit's file"), "{err}");
+        assert!(err.contains("belongs in that peer's grant file"), "{err}");
     }
 
     fn forests(name: &str) -> anyhow::Result<PathBuf> {
@@ -1798,7 +1964,7 @@ mod tests {
 
     #[test]
     fn a_named_store_lands_in_its_forest() {
-        let t = resolve(&grant("").unwrap(), &unit("checkout.service"), forests).unwrap();
+        let t = resolve(&grant("").unwrap(), &peer("checkout.service"), forests).unwrap();
         assert_eq!(
             t.path(),
             PathBuf::from("/var/log/timberfs/checkout/checkout.log")
@@ -1807,7 +1973,7 @@ mod tests {
 
         let t = resolve(
             &grant("STORE=shop\n").unwrap(),
-            &unit("checkout.service"),
+            &peer("checkout.service"),
             forests,
         )
         .unwrap();
@@ -1815,7 +1981,7 @@ mod tests {
 
         let err = resolve(
             &grant("FOREST=nope\n").unwrap(),
-            &unit("x.service"),
+            &peer("x.service"),
             forests,
         )
         .unwrap_err();
@@ -1826,19 +1992,19 @@ mod tests {
     fn a_template_expands_the_instance() {
         let d = Defaults::default();
         let by_path = main_grant("STORE_PATH=/var/log/timberfs/foo/%i.log\n", true, &d).unwrap();
-        let t = resolve(&by_path, &unit("foo@bar.service"), forests).unwrap();
+        let t = resolve(&by_path, &peer("foo@bar.service"), forests).unwrap();
         assert_eq!(t.dir, PathBuf::from("/var/log/timberfs/foo"));
         assert_eq!(t.name, "bar.log");
 
         let by_name = main_grant("STORE=foo-%i\n", true, &d).unwrap();
-        let t = resolve(&by_name, &unit("foo@bar.service"), forests).unwrap();
+        let t = resolve(&by_name, &peer("foo@bar.service"), forests).unwrap();
         assert_eq!(
             t.path(),
             PathBuf::from("/var/log/timberfs/foo-bar/foo-bar.log")
         );
 
         let literal = main_grant("STORE=100%%-%i\n", true, &d).unwrap();
-        let t = resolve(&literal, &unit("foo@x.service"), forests).unwrap();
+        let t = resolve(&literal, &peer("foo@x.service"), forests).unwrap();
         assert_eq!(t.name, "100%-x.log");
     }
 
@@ -1847,7 +2013,7 @@ mod tests {
         let g = main_grant("STORE_PATH=/srv/%i/x.log\n", true, &Defaults::default()).unwrap();
         // systemd escapes a leading '.' in an instance, so this is a forged
         // name; it is still refused.
-        let err = resolve(&g, &unit("foo@...service"), forests);
+        let err = resolve(&g, &peer("foo@...service"), forests);
         assert!(err.is_err());
     }
 
@@ -1861,7 +2027,7 @@ mod tests {
         std::fs::write(d.join("foo@special.service.conf"), "STORE=special\n").unwrap();
         std::fs::write(d.join("plain.service.conf"), "").unwrap();
 
-        let g = find_grant(&etc, &unit("foo@bar.service"))
+        let g = find_grant(&etc, &peer("foo@bar.service"))
             .unwrap()
             .unwrap()
             .main;
@@ -1873,24 +2039,48 @@ mod tests {
                 store: Some("foo-%i".into())
             }
         );
-        let g = find_grant(&etc, &unit("foo@special.service"))
+        let g = find_grant(&etc, &peer("foo@special.service"))
             .unwrap()
             .unwrap()
             .main;
         assert!(matches!(g.locate, Locate::Named { store: Some(ref s), .. } if s == "special"));
-        assert!(find_grant(&etc, &unit("plain.service")).unwrap().is_some());
-        assert!(find_grant(&etc, &unit("other.service")).unwrap().is_none());
-        assert!(find_grant(&etc, &unit("bar@baz.service"))
+        assert!(find_grant(&etc, &peer("plain.service")).unwrap().is_some());
+        assert!(find_grant(&etc, &peer("other.service")).unwrap().is_none());
+        assert!(find_grant(&etc, &peer("bar@baz.service"))
             .unwrap()
             .is_none());
 
         std::fs::write(d.join("broken.service.conf"), "STORE=a/b\n").unwrap();
         let err = format!(
             "{:#}",
-            find_grant(&etc, &unit("broken.service")).unwrap_err()
+            find_grant(&etc, &peer("broken.service")).unwrap_err()
         );
         assert!(err.contains("broken.service.conf"), "{err}");
         let _ = std::fs::remove_dir_all(&etc);
+    }
+
+    #[test]
+    fn a_container_has_its_own_grant_directory() {
+        let etc = tempdir();
+        let dir = etc.join(CONF_DIR).join(LXC_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("web01.conf"), "[err]\n").unwrap();
+        std::fs::write(dir.join("bad.conf"), "STORE=x-%i\n").unwrap();
+
+        let web = peer("lxc:web01");
+        let g = find_grant(&etc, &web).unwrap().unwrap();
+        let t = resolve(&g.main, &web, forests).unwrap();
+        assert_eq!(t.name, "web01.log");
+        let t = resolve(&g.channels["err"], &web, forests).unwrap();
+        assert_eq!(t.name, "web01-err.log");
+
+        assert!(find_grant(&etc, &peer("lxc:other")).unwrap().is_none());
+        // A unit of the same name is not granted by the container's file.
+        let unit_dir = etc.join(CONF_DIR).join(UNIT_DIR);
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        assert!(find_grant(&etc, &peer("web01.service")).unwrap().is_none());
+        let err = format!("{:#}", find_grant(&etc, &peer("lxc:bad")).unwrap_err());
+        assert!(err.contains("%i"), "{err}");
     }
 
     #[test]
@@ -1913,14 +2103,14 @@ mod tests {
         )
         .unwrap();
 
-        let t = resolve(&g, &unit("foo@one.service"), in_forest).unwrap();
+        let t = resolve(&g, &peer("foo@one.service"), in_forest).unwrap();
         assert_eq!(t.path(), forest.join("a").join("a.log"));
         assert!(!t.may_create);
 
-        let none = resolve(&g, &unit("foo@three.service"), in_forest).unwrap_err();
+        let none = resolve(&g, &peer("foo@three.service"), in_forest).unwrap_err();
         assert!(none.to_string().contains("matches no store"), "{none}");
 
-        let many = resolve(&g, &unit("foo@two.service"), in_forest).unwrap_err();
+        let many = resolve(&g, &peer("foo@two.service"), in_forest).unwrap_err();
         assert!(many.to_string().contains("matches 2 stores"), "{many}");
         let _ = std::fs::remove_dir_all(&forest);
     }
@@ -1932,7 +2122,7 @@ mod tests {
             etc,
             Options::default(),
             Box::new(move |_| Ok(forest.clone())),
-            Box::new(move |_| Unit::parse(&who.lock().unwrap())),
+            Box::new(move |_| Peer::parse(&who.lock().unwrap())),
         )
     }
 
@@ -1967,6 +2157,38 @@ mod tests {
         connect(&s, &who, "b.service", &records(None, &["from b"]));
         assert!(s.refused.lock().unwrap().contains("b.service"));
         s.close_all();
+        let _ = std::fs::remove_dir_all(&etc);
+        let _ = std::fs::remove_dir_all(&forest);
+    }
+
+    #[test]
+    fn a_unit_and_a_container_do_not_share_a_store() {
+        let etc = tempdir();
+        let forest = tempdir();
+        let units = etc.join(CONF_DIR).join(UNIT_DIR);
+        let lxc = etc.join(CONF_DIR).join(LXC_DIR);
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::create_dir_all(&lxc).unwrap();
+        std::fs::write(lxc.join("web01.conf"), "STORE=shared\n[err]\n").unwrap();
+        std::fs::write(units.join("a.service.conf"), "STORE=shared\n").unwrap();
+        let who = Arc::new(Mutex::new(String::new()));
+        let s = server(&etc, &forest, Arc::clone(&who));
+
+        connect(&s, &who, "lxc:web01", &records(None, &["from web01"]));
+        connect(&s, &who, "lxc:web01", &records(Some("err"), &["web01 err"]));
+        assert!(s.refused.lock().unwrap().is_empty());
+        let err = forest.join("web01-err");
+        assert!(crate::format::rings_path(&err, "web01-err.log").exists());
+        connect(&s, &who, "a.service", &records(None, &["from a"]));
+        assert!(s.refused.lock().unwrap().contains("a.service"));
+        s.close_all();
+
+        let s = server(&etc, &forest, Arc::clone(&who));
+        connect(&s, &who, "a.service", &records(None, &["from a"]));
+        assert!(s.refused.lock().unwrap().contains("a.service"));
+        s.close_all();
+        let bark = crate::bark::load(&forest.join("shared"), "shared.log").unwrap();
+        assert_eq!(bark[crate::bark::ROUTED_FROM], "lxc:web01");
         let _ = std::fs::remove_dir_all(&etc);
         let _ = std::fs::remove_dir_all(&forest);
     }
@@ -2025,7 +2247,7 @@ mod tests {
         assert_eq!(unknown.channel.as_deref(), Some("other"));
 
         let in_forest = |_: &str| Ok(PathBuf::from("/var/log/timberfs"));
-        let t = resolve(panic, &unit("exim.service"), in_forest).unwrap();
+        let t = resolve(panic, &peer("exim.service"), in_forest).unwrap();
         assert_eq!(
             t.path(),
             PathBuf::from("/var/log/timberfs/exim-panic/exim-panic.log")
@@ -2039,7 +2261,7 @@ mod tests {
     #[test]
     fn a_section_expands_the_instance() {
         let file = parse_grant("[err]\nSTORE=foo-%i-err\n", true, &Defaults::default()).unwrap();
-        let t = resolve(&file.channels["err"], &unit("foo@bar.service"), forests).unwrap();
+        let t = resolve(&file.channels["err"], &peer("foo@bar.service"), forests).unwrap();
         assert_eq!(t.name, "foo-bar-err.log");
     }
 
@@ -2047,12 +2269,12 @@ mod tests {
     fn malformed_sections_are_refused() {
         for (text, says) in [
             ("FALLBACK=x\n[y]\n", "names no section"),
-            ("[y]\nFALLBACK=y\n", "belongs in a unit file's preamble"),
+            ("[y]\nFALLBACK=y\n", "belongs in a grant file's preamble"),
             ("[a.b]\n", "not allowed"),
             ("[]\n", "1 to 64"),
             ("[a]\n[a]\n", "already declared"),
             ("[a\n", "ends with ']'"),
-            ("[a]\nSTORE=x-%i\n", "only a file for a template"),
+            ("[a]\nSTORE=x-%i\n", "only a unit file for a template"),
             ("[a]\nSTORE=x\nSTORE=y\n", "already set"),
             ("[a]\nSELECT=[a=b]\nSTORE=x\n", "STORE cannot"),
         ] {
@@ -2060,20 +2282,28 @@ mod tests {
             assert!(err.contains(says), "{text:?}: {err}");
         }
         let err = parse_defaults("[a]\n").unwrap_err().to_string();
-        assert!(err.contains("sections belong in a unit's file"), "{err}");
+        assert!(err.contains("sections belong in a grant file"), "{err}");
     }
 
     #[test]
-    fn an_fd_name_carries_the_unit_and_channel() {
-        let u = unit("a:b@c.service");
-        for channel in [None, Some("reject")] {
-            let name = fdname(0xabc, 7, &u, channel);
-            assert!(!name.contains(':'), "{name}");
-            let (got, ch) = parse_fdname(&name).unwrap();
-            assert_eq!(got, Some(u.clone()));
-            assert_eq!(ch.as_deref(), channel);
+    fn an_fd_name_carries_the_peer_and_channel() {
+        for p in [
+            peer("a:b@c.service"),
+            peer("lxc:web-01"),
+            peer("lxc:proj_web01"),
+            peer("lxc:service"),
+            peer("lxc:web.prod"),
+            peer("lxc:foo.slice"),
+        ] {
+            for channel in [None, Some("reject")] {
+                let name = fdname(0xabc, 7, &p, channel);
+                assert!(!name.contains(':') && !name.contains('/'), "{name}");
+                let (got, ch) = parse_fdname(&name).unwrap();
+                assert_eq!(got, Some(p.clone()), "{name}");
+                assert_eq!(ch.as_deref(), channel);
+            }
         }
-        let long = unit(&format!("{}.service", "x".repeat(240)));
+        let long = peer(&format!("{}.service", "x".repeat(240)));
         let (got, ch) = parse_fdname(&fdname(1, 2, &long, Some("err"))).unwrap();
         assert_eq!((got, ch.as_deref()), (None, Some("err")));
         assert_eq!(parse_fdname("c1.0"), Some((None, None)));
