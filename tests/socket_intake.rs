@@ -82,6 +82,19 @@ impl Intake {
     }
 }
 
+/// A records stream: stream-start, then an entry per item.
+fn records(entries: &[&str]) -> Vec<u8> {
+    let mut out = b"\x1estream-start\x1fv=1\0".to_vec();
+    for e in entries {
+        out.extend(entry(e));
+    }
+    out
+}
+
+fn entry(data: &str) -> Vec<u8> {
+    format!("\x1eentry\x1flen={}\0{data}\0", data.len()).into_bytes()
+}
+
 fn query(store: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_timberfs"))
         .arg("query")
@@ -103,16 +116,16 @@ fn a_granted_unit_writes_its_store() {
         eprintln!("skipped: this test runs in no systemd unit");
         return;
     };
-    let dir = Scratch::new("text");
+    let dir = Scratch::new("granted");
     let store = dir.0.join("out").join("mine.log");
     grant(
         &dir.0,
         &unit.name,
-        &format!("STORE_PATH={}\nFORMAT=text\n", store.display()),
+        &format!("STORE_PATH={}\n", store.display()),
     );
     let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
-    intake.send(b"first\nsecond");
-    intake.send(b"third\n");
+    intake.send(&records(&["first\n", "second\n"]));
+    intake.send(&records(&["third\n"]));
     let said = intake.stop();
 
     let got = query(&store);
@@ -140,10 +153,7 @@ fn a_records_stream_lands_entry_by_entry() {
         &format!("STORE_PATH={}\n", store.display()),
     );
     let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
-    let mut stream = b"\x1estream-start\x1fv=1\0".to_vec();
-    for line in ["one\n", "two\n"] {
-        stream.extend(format!("\x1eentry\x1flen={}\0{line}\0", line.len()).as_bytes());
-    }
+    let mut stream = records(&["one\n", "two\n"]);
     stream.extend(b"\x1estream-end\0");
     intake.send(&stream);
     let said = intake.stop();
@@ -157,10 +167,10 @@ fn a_unit_without_a_grant_is_refused_once() {
         return;
     }
     let dir = Scratch::new("refused");
-    grant(&dir.0, "someone-else.service", "FORMAT=text\n");
+    grant(&dir.0, "someone-else.service", "");
     let intake = Intake::start(&dir.0, &dir.0.join("intake.sock"));
-    intake.send(b"not mine\n");
-    intake.send(b"still not mine\n");
+    intake.send(&records(&["not mine\n"]));
+    intake.send(&records(&["still not mine\n"]));
     let said = intake.stop();
     assert_eq!(said.matches("refusing").count(), 1, "{said}");
     assert!(said.contains("no grant"), "{said}");
@@ -271,14 +281,18 @@ fn a_restart_loses_nothing_a_connection_sent() {
     grant(
         &dir.0,
         &unit.name,
-        &format!("STORE_PATH={}\nFORMAT=text\n", store.display()),
+        &format!("STORE_PATH={}\n", store.display()),
     );
     let systemd = FakeSystemd::new(&dir.0);
     let listener = std::os::unix::net::UnixListener::bind(dir.0.join("intake.sock")).unwrap();
 
     let first = systemd.start(&dir.0, &state, &[(&listener, "intake.socket")]);
     let mut producer = UnixStream::connect(dir.0.join("intake.sock")).unwrap();
-    producer.write_all(b"before\nhalf a ").unwrap();
+    // A whole entry, then part of the next.
+    let half = entry("half an entry\n");
+    let mut opening = records(&["before\n"]);
+    opening.extend(&half[..half.len() - 6]);
+    producer.write_all(&opening).unwrap();
     let (stored, fd) = systemd.recv();
     assert!(stored.starts_with("FDSTORE=1\nFDNAME="), "{stored}");
     let fdname = stored
@@ -291,10 +305,11 @@ fn a_restart_loses_nothing_a_connection_sent() {
     let said = stop(first);
 
     // Written while nothing is reading: it waits in the socket.
-    producer.write_all(b"line\nwhile down\n").unwrap();
+    producer.write_all(&half[half.len() - 6..]).unwrap();
+    producer.write_all(&entry("while down\n")).unwrap();
 
     let second = systemd.start(&dir.0, &state, &[(&listener, "listen"), (&conn, &fdname)]);
-    producer.write_all(b"after\n").unwrap();
+    producer.write_all(&entry("after\n")).unwrap();
     drop(producer);
     let (removed, _) = systemd.recv();
     assert_eq!(removed, format!("FDSTOREREMOVE=1\nFDNAME={fdname}\n"));
@@ -302,7 +317,7 @@ fn a_restart_loses_nothing_a_connection_sent() {
 
     assert_eq!(
         query(&store),
-        "before\nhalf a line\nwhile down\nafter\n",
+        "before\nhalf an entry\nwhile down\nafter\n",
         "first run:\n{said}\nsecond run:\n{said2}"
     );
 }

@@ -222,17 +222,19 @@ which its package can ship:
 ```sh
 systemctl enable --now timberfs-socket.socket timberfs-socket.service
 
-# /etc/timberfs/socket.d/unit/nginx.service.conf
-FORMAT=text
+# /etc/timberfs/socket.d/unit/checkout.service.conf
 DECLARE=retain=90d
 
-# systemctl edit nginx.service
-[Service]
-StandardOutput=file:/run/timberfs/intake.sock
+[audit]
+DECLARE=retain=365d
 ```
 
-`timberfs query nginx` then reads it. A records-format producer connects to
-the socket itself, and keeps its own timestamps.
+The service writes a timberfs-records(5) stream to
+`/run/timberfs/intake.sock`, usually through its logging library, and its
+entries keep the timestamps it gives them. `timberfs query checkout` then reads
+it. A stream that names `channel=audit` in its `stream-start` writes
+`checkout-audit`, with its own retention. A producer that writes only plain
+text uses a FIFO intake or `file-intake` instead.
 
 *Why not a `timberfs-log@` pair per service:* that is a FIFO, a process and a
 `SocketGroup=` drop-in for every producer. Here it is one process, and the

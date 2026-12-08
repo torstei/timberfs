@@ -284,9 +284,11 @@ drop-in below).
 
 One unix socket, `/run/timberfs/intake.sock`, and one process for every
 producer on the host. Each connection is written to the store of the systemd
-unit that made it, and a unit may write only when a file grants it. That
-replaces a `timberfs-log@` pair per producer (a FIFO, a process and a
-`SocketGroup=` drop-in each) with one file per producer.
+unit that made it, and a unit may write only when a file grants it. A
+producer writes a timberfs-records(5) stream, usually through its logging
+library; the intake reads no other format. For a records producer that replaces
+a `timberfs-log@` pair (a FIFO, a process and a `SocketGroup=` drop-in each)
+with one file. A producer of plain text keeps a FIFO intake or `file-intake`.
 
 ```sh
 systemctl enable --now timberfs-socket.socket timberfs-socket.service
@@ -334,20 +336,18 @@ Every key is optional, so an empty file is a complete grant:
 | `FOREST=` | the forest `STORE` and `SELECT` use, by name; default `default` |
 | `STORE_PATH=` | the store's full path, instead of `STORE` and `FOREST` |
 | `SELECT=` | the one existing store in the forest matching a selector, as `list --select` takes it |
-| `FORMAT=` | `records` (timberfs-records(5), the default) or `text` (lines, stamped on arrival) |
 | `DECLARE=` | what a store is created with: `retain=`, `retain_size=`, `index=`, `wal=`, labels |
 
 ```ini
 # /etc/timberfs/socket.d/unit/checkout.service.conf
-FORMAT=records
 DECLARE=index=true retain=365d
 
 # /etc/timberfs/socket.d/unit/worker@.service.conf — every instance its own store
 STORE_PATH=/var/log/timberfs/worker/%i.log
 ```
 
-`/etc/timberfs/socket.conf` holds the defaults for `FOREST`, `FORMAT` and
-`DECLARE`, which a grant overrides key by key. `%i` in `STORE`, `STORE_PATH` or
+`/etc/timberfs/socket.conf` holds the defaults for `FOREST` and `DECLARE`,
+which a grant overrides key by key. `%i` in `STORE`, `STORE_PATH` or
 `SELECT` is the unit's instance as systemd escapes it, which cannot contain a
 `/`. A `SELECT` finding no store, or several, refuses the unit; it never
 creates one. With `SELECT`, labels take part in granting access, so whoever
@@ -359,19 +359,19 @@ labels, and ships the grant beside it, and the intake opens what exists. A
 grant's `DECLARE` and `host`. An existing store keeps what it declares.
 
 **One store takes one unit,** though one unit may write several (see channels
-below). A second unit routed to a store another unit writes is refused. The unit is recorded in the store's manifest, so this holds
-across restarts and against the other intakes. Keeping two grants from naming
-one store is the operator's job; the refusal is what they see when they get it
-wrong. Several connections from one unit (worker processes) share its store,
-interleaved at record or line boundaries in arrival order. That is a change
-from a FIFO per producer, where one stream is one writer's.
+below). A second unit routed to a store another unit writes is refused. The
+unit is recorded in the store's manifest, so this holds across restarts and
+against the other intakes. Keeping two grants from naming one store is the
+operator's job; the refusal is what they see when they get it wrong. Several
+connections from one unit (worker processes) share its store, interleaved a
+record at a time in arrival order. That is a change from a FIFO per producer,
+where one stream is one writer's.
 
 **Several stores per unit: channels.** A unit that writes several logs with
 different retention lists them as sections of its grant. Each section is a
 channel, and takes the same keys as the preamble; `FOREST` and `DECLARE` it
-does not set come from the preamble. A section is always `FORMAT=records`,
-whatever the preamble says, since a records stream names the channel. A
-section that names no store writes `<unit name without suffix>-<channel>`.
+does not set come from the preamble. A section that names no store writes
+`<unit name without suffix>-<channel>`.
 
 ```ini
 # /etc/timberfs/socket.d/unit/exim.service.conf
@@ -387,11 +387,10 @@ DECLARE=index=true retain=365d
 [panic]
 ```
 
-A records stream names its channel in its `stream-start`, as
-`channel=reject`; the intake reads that first record before it routes the
-connection. A connection has one channel for its whole life, so a
-records-format logging library opens a writer per logger that needs its own
-store. Text, and an unmodified service's stdout, carry no channel and write the
+A stream names its channel in its `stream-start`, as `channel=reject`; the
+intake reads that first record before it routes the connection. A connection
+has one channel for its whole life, so a logging library opens a writer per
+logger that needs its own store. A stream naming no channel writes the
 preamble's store.
 
 A channel the grant does not list is refused, unless the preamble names a
@@ -399,20 +398,6 @@ section to take it: `FALLBACK=<section>`. A producer can then add channels
 before its grant lists them without losing what it writes. Channel names are
 letters, digits, `-` and `_`. The grant still decides which stores a unit
 reaches; a channel only picks one of them.
-
-**An unmodified service.** systemd connects a service's output to a unix
-socket when `StandardOutput=file:` names one:
-
-```ini
-# systemctl edit nginx.service
-[Service]
-StandardOutput=file:/run/timberfs/intake.sock
-```
-
-with a grant saying `FORMAT=text`. systemd makes that connection from the
-service's own cgroup, from systemd 237 on, so it is identified as the service.
-A service that exits at once after writing can still lose the race described
-above.
 
 **Restarts.** The `.socket` holds the listening socket, and the `.service`
 hands each accepted connection to systemd's file descriptor store

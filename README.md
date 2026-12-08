@@ -117,12 +117,12 @@ systemctl enable --now timberfs-file@exim
 **a3) One socket for every service** — `timberfs socket-intake` writes each
 connection on `/run/timberfs/intake.sock` to the store of the systemd unit that
 made it, and a unit writes only if `/etc/timberfs/socket.d/unit/<unit>.conf`
-grants it. An unmodified service needs only `StandardOutput=file:` pointing at
-the socket:
+grants it. The producer writes a timberfs-records(5) stream, which a logging
+library can do for it, and names a channel when one unit needs several stores:
 
 ```sh
 systemctl enable --now timberfs-socket.socket timberfs-socket.service
-echo FORMAT=text > /etc/timberfs/socket.d/unit/myapp.service.conf
+touch /etc/timberfs/socket.d/unit/myapp.service.conf     # myapp writes `myapp`
 ```
 
 **b) Pipe it** — if the producer can write to a pipe, cut the plain file

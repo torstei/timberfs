@@ -16,11 +16,6 @@
 # `timberfs forest list` shows. Default: default.
 #FOREST=default
 
-# records: the producer writes a timberfs-records(5) stream.
-# text: lines, each stamped when it arrives.
-# Default: records.
-#FORMAT=records
-
 # Properties a store is CREATED with, as KEY=VALUE pairs: retain=90d,
 # retain_size=50G, index=true, wal=true, or any free-form label. An existing
 # store keeps what it declares. A grant that states its own DECLARE replaces
@@ -30,9 +25,7 @@
 # --- /etc/timberfs/socket.d/unit/nginx.service.conf ------------------------
 
 # An empty file is a complete grant: nginx.service writes the store `nginx`
-# in the default forest, as records. Every key below is optional.
-#
-#FORMAT=text
+# in the default forest. Every key below is optional.
 
 # Name the store yourself (default: the unit's name without its suffix)...
 #STORE=web
@@ -60,10 +53,9 @@
 
 # Several stores for one unit: each [section] is a channel, taking the keys
 # above. FOREST and DECLARE it does not set come from the lines before the
-# first section. A section is always records, and one naming no store writes
-# <unit>-<channel> (exim-panic below). A records producer names its channel
-# in stream-start (channel=reject); a connection naming none, and every text
-# connection, writes the preamble's store.
+# first section. A section naming no store writes <unit>-<channel>
+# (exim-panic below). A producer names its channel in stream-start
+# (channel=reject); a connection naming none writes the preamble's store.
 #
 #STORE=exim-main
 #DECLARE=index=true retain=90d

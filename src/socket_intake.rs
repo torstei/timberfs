@@ -33,13 +33,12 @@ const STORE: &str = "STORE";
 const FOREST: &str = "FOREST";
 const STORE_PATH: &str = "STORE_PATH";
 const SELECT: &str = "SELECT";
-const FORMAT: &str = "FORMAT";
 const DECLARE: &str = "DECLARE";
 const FALLBACK: &str = "FALLBACK";
 
-const GRANT_KEYS: &[&str] = &[STORE, FOREST, STORE_PATH, SELECT, FORMAT, DECLARE];
-const PREAMBLE_KEYS: &[&str] = &[STORE, FOREST, STORE_PATH, SELECT, FORMAT, DECLARE, FALLBACK];
-const DEFAULT_KEYS: &[&str] = &[FOREST, FORMAT, DECLARE];
+const GRANT_KEYS: &[&str] = &[STORE, FOREST, STORE_PATH, SELECT, DECLARE];
+const PREAMBLE_KEYS: &[&str] = &[STORE, FOREST, STORE_PATH, SELECT, DECLARE, FALLBACK];
+const DEFAULT_KEYS: &[&str] = &[FOREST, DECLARE];
 
 /// A channel name travels in a stream-start field and in an fd name, so it
 /// is kept to characters neither gives a meaning.
@@ -175,29 +174,10 @@ fn unit_of_cgroup_path(path: &str) -> Option<Unit> {
     Some(unit)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
-    /// A timberfs-records(5) stream.
-    Records,
-    /// Lines, each stamped on arrival.
-    Text,
-}
-
-impl Format {
-    fn parse(value: &str) -> anyhow::Result<Format> {
-        match value {
-            "records" => Ok(Format::Records),
-            "text" => Ok(Format::Text),
-            _ => bail!("{FORMAT}={value}: expected records or text"),
-        }
-    }
-}
-
 /// What `socket.conf` declares for every grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Defaults {
     forest: Option<String>,
-    format: Option<Format>,
     declare: Option<Vec<String>>,
 }
 
@@ -222,7 +202,6 @@ pub enum Locate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub locate: Locate,
-    pub format: Format,
     pub declare: Vec<String>,
     /// The section this came from; None for the preamble.
     pub channel: Option<String>,
@@ -375,9 +354,6 @@ pub fn parse_defaults(text: &str) -> anyhow::Result<Defaults> {
     for (line, key, value) in key_values(&lines, DEFAULT_KEYS)? {
         match key {
             FOREST => d.forest = Some(forest_name(value, line)?),
-            FORMAT => {
-                d.format = Some(Format::parse(value).with_context(|| format!("line {line}"))?)
-            }
             _ => d.declare = Some(declarations(value, line)?),
         }
     }
@@ -395,8 +371,7 @@ fn forest_name(value: &str, line: usize) -> anyhow::Result<String> {
 /// template or an instance, which is what makes `%i` meaningful in it.
 ///
 /// A section inherits FOREST and DECLARE from the preamble, which inherits
-/// them from `defaults`; where its store is, it says itself. A section is
-/// always records, since a records stream-start is what names a channel.
+/// them from `defaults`; where its store is, it says itself.
 pub fn parse_grant(text: &str, templated: bool, defaults: &Defaults) -> anyhow::Result<GrantFile> {
     let (preamble, sections) = split_sections(text)?;
     let kv = key_values(&preamble, PREAMBLE_KEYS)?;
@@ -414,20 +389,11 @@ pub fn parse_grant(text: &str, templated: bool, defaults: &Defaults) -> anyhow::
                 .clone()
                 .unwrap_or_else(|| DEFAULT_FOREST.to_string()),
         }),
-        format: Some(Format::Records),
         declare: Some(main.declare.clone()),
     };
     let mut channels = BTreeMap::new();
     for (name, _, lines) in &sections {
         let kv = key_values(lines, GRANT_KEYS)?;
-        if let Some((line, _, v)) = kv.iter().find(|(_, k, _)| *k == FORMAT) {
-            if Format::parse(v).with_context(|| format!("line {line}"))? != Format::Records {
-                bail!(
-                    "line {line}: [{name}] is a channel, which a records stream-start names, \
-                     so it cannot be {FORMAT}={v}"
-                );
-            }
-        }
         let grant = parse_block(&kv, templated, &inherited, Some(name))?;
         channels.insert(name.clone(), grant);
     }
@@ -509,17 +475,12 @@ fn parse_block(
             store: store.map(|(_, v)| v.to_string()),
         }
     };
-    let format = match get(FORMAT) {
-        Some((line, v)) => Format::parse(v).with_context(|| format!("line {line}"))?,
-        None => defaults.format.unwrap_or(Format::Records),
-    };
     let declare = match declare {
         Some((line, v)) => declarations(v, line)?,
         None => defaults.declare.clone().unwrap_or_default(),
     };
     Ok(Grant {
         locate,
-        format,
         declare,
         channel: channel.map(str::to_string),
     })
@@ -606,7 +567,6 @@ pub fn load_defaults(etc: &Path) -> anyhow::Result<Defaults> {
 pub struct Target {
     pub dir: PathBuf,
     pub name: String,
-    pub format: Format,
     pub declare: Vec<String>,
     /// Whether a missing store may be created. A selector has no location
     /// to create one at.
@@ -629,7 +589,6 @@ pub fn resolve(
     let target = |dir: PathBuf, name: String, may_create: bool| Target {
         dir,
         name,
-        format: grant.format,
         declare: grant.declare.clone(),
         may_create,
     };
@@ -687,9 +646,6 @@ pub fn resolve(
 /// reading, so their peers' sockets fill: the backpressure a full FIFO
 /// gives.
 const LANE_DEPTH: usize = 1024;
-/// A text line longer than this is cut, so one peer cannot grow a buffer
-/// without bound.
-const MAX_LINE: usize = 1 << 20;
 const TICK: Duration = Duration::from_secs(1);
 /// How often a connection looks up from its read to see whether the
 /// process is stopping.
@@ -760,11 +716,6 @@ enum Msg {
     Entry {
         first: u64,
         last: u64,
-        data: Vec<u8>,
-    },
-    /// Whole lines, stamped on arrival.
-    Lines {
-        at: u64,
         data: Vec<u8>,
     },
     Close,
@@ -884,6 +835,18 @@ impl Server {
 
         let from_stream = match self.opening(&conn, &mut pending) {
             Ok(Opening::Channel(c)) => c,
+            Ok(Opening::NotRecords) => {
+                self.forget(restored.as_deref());
+                self.refuse(
+                    &unit.name,
+                    format!(
+                        "refusing {}: not a timberfs-records(5) stream, the only format \
+                         this intake reads",
+                        unit.name
+                    ),
+                );
+                return;
+            }
             Ok(Opening::Stopping) => {
                 // Not routed yet: the next run reads the opening again.
                 let fdname = restored.or_else(|| self.store_fd(&conn, &unit, channel.as_deref()));
@@ -923,7 +886,6 @@ impl Server {
 
         let fdname = restored.or_else(|| self.store_fd(&conn, &unit, channel.as_deref()));
         let mut pump = Pump {
-            format: grant.format,
             pending,
             started: false,
         };
@@ -960,6 +922,9 @@ impl Server {
     fn opening(&self, conn: &UnixStream, pending: &mut Vec<u8>) -> anyhow::Result<Opening> {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            if pending.first().is_some_and(|&b| b != 0x1e) {
+                return Ok(Opening::NotRecords);
+            }
             if let Some(channel) = stream_channel(pending) {
                 return Ok(Opening::Channel(channel));
             }
@@ -986,7 +951,7 @@ impl Server {
             match self.read_some(conn, &mut buf)? {
                 Got::Stopping => return Ok(Ended::Stopping),
                 Got::Eof => {
-                    pump.finish(tx)?;
+                    pump.finish()?;
                     return Ok(Ended::Eof);
                 }
                 Got::Bytes(n) => {
@@ -1247,7 +1212,6 @@ fn run_lane(mut w: Writer, rx: Receiver<Msg>) {
 fn write(w: &mut Writer, name: &str, msg: Msg) {
     let result = match msg {
         Msg::Entry { first, last, data } => w.append_windowed(first, last, &data),
-        Msg::Lines { at, data } => w.append_bytes(at, &data),
         Msg::Close => return,
     };
     if let Err(e) = result {
@@ -1270,12 +1234,13 @@ enum Got {
 enum Opening {
     /// The channel the stream-start names, if the stream opens with one.
     Channel(Option<String>),
+    /// The bytes are not a timberfs-records(5) stream.
+    NotRecords,
     Stopping,
 }
 
 /// One connection's bytes not yet turned into entries.
 struct Pump {
-    format: Format,
     pending: Vec<u8>,
     started: bool,
 }
@@ -1285,33 +1250,6 @@ impl Pump {
     /// closed.
     fn feed(&mut self, bytes: &[u8], tx: &SyncSender<Msg>) -> anyhow::Result<bool> {
         self.pending.extend_from_slice(bytes);
-        match self.format {
-            Format::Text => Ok(self.lines(tx)),
-            Format::Records => self.records(tx),
-        }
-    }
-
-    /// Whole lines only, so connections sharing a store interleave at line
-    /// boundaries.
-    fn lines(&mut self, tx: &SyncSender<Msg>) -> bool {
-        let data = if let Some(i) = memchr::memrchr(b'\n', &self.pending) {
-            let rest = self.pending.split_off(i + 1);
-            std::mem::replace(&mut self.pending, rest)
-        } else if self.pending.len() >= MAX_LINE {
-            let mut cut = std::mem::take(&mut self.pending);
-            cut.push(b'\n');
-            cut
-        } else {
-            return true;
-        };
-        tx.send(Msg::Lines {
-            at: crate::store::now_ms(),
-            data,
-        })
-        .is_ok()
-    }
-
-    fn records(&mut self, tx: &SyncSender<Msg>) -> anyhow::Result<bool> {
         let mut at = 0;
         let mut open = true;
         while let Some((used, entry)) = next_record(&self.pending[at..], &mut self.started)? {
@@ -1327,27 +1265,15 @@ impl Pump {
         Ok(open)
     }
 
-    /// The end of the stream: a last line without a newline is given one,
-    /// and a record cut short is said.
-    fn finish(&mut self, tx: &SyncSender<Msg>) -> anyhow::Result<()> {
+    /// The end of the stream: a record cut short is said.
+    fn finish(&self) -> anyhow::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        match self.format {
-            Format::Text => {
-                let mut data = std::mem::take(&mut self.pending);
-                data.push(b'\n');
-                let _ = tx.send(Msg::Lines {
-                    at: crate::store::now_ms(),
-                    data,
-                });
-                Ok(())
-            }
-            Format::Records => bail!(
-                "the connection closed {} bytes into a record, which is dropped",
-                self.pending.len()
-            ),
-        }
+        bail!(
+            "the connection closed {} bytes into a record, which is dropped",
+            self.pending.len()
+        )
     }
 }
 
@@ -1358,7 +1284,7 @@ fn next_record(buf: &[u8], started: &mut bool) -> anyhow::Result<Option<(usize, 
         return Ok(None);
     }
     if buf[0] != 0x1e {
-        bail!("not a timberfs-records(5) stream (raw text? the grant says FORMAT=records)");
+        bail!("not a timberfs-records(5) stream, the only format this intake reads");
     }
     let Some(nul) = memchr::memchr(0, buf) else {
         if buf.len() as u64 > crate::records::MAX_RECORD_HEADER {
@@ -1428,7 +1354,7 @@ fn header(hdr: &[u8]) -> (&[u8], Vec<(&[u8], &[u8])>) {
 
 /// The channel a stream-start at the head of `buf` names. None while `buf`
 /// holds too little to tell; Some(None) when the stream does not open with
-/// a stream-start, or it names no channel.
+/// a stream-start, or that names no channel.
 fn stream_channel(buf: &[u8]) -> Option<Option<String>> {
     if *buf.first()? != 0x1e {
         return Some(None);
@@ -1809,7 +1735,6 @@ mod tests {
                     forest: "default".into(),
                     store: None
                 },
-                format: Format::Records,
                 declare: vec![],
                 channel: None,
             }
@@ -1818,10 +1743,8 @@ mod tests {
 
     #[test]
     fn the_unit_file_overrides_the_defaults() {
-        let d =
-            parse_defaults("FOREST=apps\nFORMAT=text\nDECLARE=retain=90d index=true\n").unwrap();
+        let d = parse_defaults("FOREST=apps\nDECLARE=retain=90d index=true\n").unwrap();
         let inherited = main_grant("", false, &d).unwrap();
-        assert_eq!(inherited.format, Format::Text);
         assert_eq!(inherited.declare, vec!["retain=90d", "index=true"]);
         assert_eq!(
             inherited.locate,
@@ -1830,13 +1753,7 @@ mod tests {
                 store: None
             }
         );
-        let own = main_grant(
-            "FORMAT=records\nDECLARE=retain=365d\nFOREST=other\n",
-            false,
-            &d,
-        )
-        .unwrap();
-        assert_eq!(own.format, Format::Records);
+        let own = main_grant("DECLARE=retain=365d\nFOREST=other\n", false, &d).unwrap();
         assert_eq!(own.declare, vec!["retain=365d"]);
         assert_eq!(
             own.locate,
@@ -1859,7 +1776,7 @@ mod tests {
             ("STORE=a/b\n", "not allowed"),
             ("STORE=x\nSTORE=y\n", "already set"),
             ("SOURCE=/x\n", "unknown key"),
-            ("FORMAT=json\n", "records or text"),
+            ("FORMAT=records\n", "unknown key"),
             ("SELECT=[a=b\n", "SELECT"),
             ("STORE=foo-%I\n", "%I is not"),
             ("STORE=foo-%i\n", "only a file for a template"),
@@ -1939,7 +1856,7 @@ mod tests {
         let etc = tempdir();
         let d = etc.join(CONF_DIR).join(UNIT_DIR);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(etc.join(DEFAULTS_FILE), "FORMAT=text\n").unwrap();
+        std::fs::write(etc.join(DEFAULTS_FILE), "DECLARE=retain=1d\n").unwrap();
         std::fs::write(d.join("foo@.service.conf"), "STORE=foo-%i\n").unwrap();
         std::fs::write(d.join("foo@special.service.conf"), "STORE=special\n").unwrap();
         std::fs::write(d.join("plain.service.conf"), "").unwrap();
@@ -1948,7 +1865,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .main;
-        assert_eq!(g.format, Format::Text);
+        assert_eq!(g.declare, vec!["retain=1d"]);
         assert_eq!(
             g.locate,
             Locate::Named {
@@ -2033,21 +1950,21 @@ mod tests {
         let forest = tempdir();
         let units = etc.join(CONF_DIR).join(UNIT_DIR);
         std::fs::create_dir_all(&units).unwrap();
-        std::fs::write(units.join("a.service.conf"), "STORE=shared\nFORMAT=text\n").unwrap();
-        std::fs::write(units.join("b.service.conf"), "STORE=shared\nFORMAT=text\n").unwrap();
+        std::fs::write(units.join("a.service.conf"), "STORE=shared\n").unwrap();
+        std::fs::write(units.join("b.service.conf"), "STORE=shared\n").unwrap();
         let who = Arc::new(Mutex::new(String::new()));
         let s = server(&etc, &forest, Arc::clone(&who));
 
-        connect(&s, &who, "a.service", b"from a\n");
-        connect(&s, &who, "a.service", b"a again\n");
+        connect(&s, &who, "a.service", &records(None, &["from a"]));
+        connect(&s, &who, "a.service", &records(None, &["a again"]));
         assert!(s.refused.lock().unwrap().is_empty());
-        connect(&s, &who, "b.service", b"from b\n");
+        connect(&s, &who, "b.service", &records(None, &["from b"]));
         assert!(s.refused.lock().unwrap().contains("b.service"));
         s.close_all();
 
         // And across a restart, from the manifest.
         let s = server(&etc, &forest, Arc::clone(&who));
-        connect(&s, &who, "b.service", b"from b\n");
+        connect(&s, &who, "b.service", &records(None, &["from b"]));
         assert!(s.refused.lock().unwrap().contains("b.service"));
         s.close_all();
         let _ = std::fs::remove_dir_all(&etc);
@@ -2081,9 +1998,9 @@ mod tests {
     fn sections_are_channels_that_inherit_the_preamble() {
         let d = parse_defaults("FOREST=apps\n").unwrap();
         let file = parse_grant(
-            "STORE=exim-main\nFORMAT=text\nDECLARE=index=true retain=90d\nFALLBACK=other\n\n\
+            "STORE=exim-main\nDECLARE=index=true retain=90d\nFALLBACK=other\n\n\
              [reject]\nSTORE=exim-reject\nDECLARE=retain=365d\n\n\
-             [panic]\n\n[other]\nFORMAT=records\n",
+             [panic]\n\n[other]\nSTORE=exim-other\n",
             false,
             &d,
         )
@@ -2100,11 +2017,9 @@ mod tests {
         );
         let panic = &file.channels["panic"];
         assert_eq!(panic.declare, vec!["index=true", "retain=90d"]);
-        assert_eq!(panic.format, Format::Records);
 
         let main = file.channel(None).unwrap();
         assert_eq!(main.channel, None);
-        assert_eq!(main.format, Format::Text);
         assert_eq!(file.channel(Some("reject")).unwrap(), reject);
         let unknown = file.channel(Some("nope")).unwrap();
         assert_eq!(unknown.channel.as_deref(), Some("other"));
@@ -2140,7 +2055,6 @@ mod tests {
             ("[a]\nSTORE=x-%i\n", "only a file for a template"),
             ("[a]\nSTORE=x\nSTORE=y\n", "already set"),
             ("[a]\nSELECT=[a=b]\nSTORE=x\n", "STORE cannot"),
-            ("[a]\nFORMAT=text\n", "cannot be FORMAT=text"),
         ] {
             let err = format!("{:#}", grant(text).unwrap_err());
             assert!(err.contains(says), "{text:?}: {err}");
@@ -2198,6 +2112,7 @@ mod tests {
         let units = etc.join(CONF_DIR).join(UNIT_DIR);
         std::fs::create_dir_all(&units).unwrap();
         std::fs::write(units.join("exim.service.conf"), "[reject]\n").unwrap();
+        std::fs::write(units.join("plain.service.conf"), "").unwrap();
         std::fs::write(units.join("loose.service.conf"), "FALLBACK=rest\n[rest]\n").unwrap();
         let who = Arc::new(Mutex::new(String::new()));
         let s = server(&etc, &forest, Arc::clone(&who));
@@ -2220,6 +2135,10 @@ mod tests {
             }
         }
         assert!(!exists("exim-nope"));
+
+        connect(&s, &who, "plain.service", b"a line of text\n");
+        assert!(s.refused.lock().unwrap().contains("plain.service"));
+        assert!(!exists("plain"));
 
         connect(&s, &who, "loose.service", &records(Some("new"), &["x"]));
         assert!(exists("loose-rest"));

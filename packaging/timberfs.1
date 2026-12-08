@@ -2546,8 +2546,15 @@ three processes for the same three
 .IR DIR ]
 .RB [ \-\-exit\-on\-upgrade ]
 .PP
-Receive log streams on ONE unix socket, for every producer on the host, and
-write each connection to the store of the systemd unit that made it. The
+Receive
+.BR timberfs\-records (5)
+streams on ONE unix socket, for every producer on the host, and write each
+connection to the store of the systemd unit that made it. A stream keeps
+the write window each entry states. It reads no other format: a stream that
+does not open as records is refused, and a producer of plain text keeps a
+FIFO intake or
+.BR file\-intake .
+The
 unit is read from the connecting process's cgroup
 .RB ( SO_PEERCRED ,
 then
@@ -2615,15 +2622,6 @@ None, or several, refuses the unit; a selector never creates a store.
 Labels then take part in granting access, so whoever may label the stores
 in that forest is trusted with it.
 .TP
-.BR FORMAT= records | text
-.B records
-is a
-.BR timberfs\-records (5)
-stream, whose entries keep a write window they state;
-.B text
-is lines, each stamped when it arrives. Default:
-.BR records .
-.TP
 .BI DECLARE= KEY=VALUE\fR.\|.\|.
 What a store is CREATED with:
 .BR retain ,
@@ -2634,8 +2632,7 @@ or any label. An existing store keeps what it declares. Every store this
 intake creates also declares
 .BR host .
 .PP
-.BR FOREST ,
-.B FORMAT
+.B FOREST
 and
 .B DECLARE
 may also be set in
@@ -2660,7 +2657,7 @@ unit that writes it is recorded in its manifest, so that holds across
 restarts and against any other intake. Keeping two grants from naming one
 store is the operator's job; this is what they see when they get it wrong.
 Several connections from ONE unit (worker processes) share its store and are
-interleaved whole: a record, or a line, at a time.
+interleaved a whole record at a time.
 .PP
 .B Channels: several stores per unit.
 A grant can list sections,
@@ -2669,20 +2666,18 @@ each taking the keys above; what a section does not set of
 .B FOREST
 and
 .B DECLARE
-it takes from the lines before the first section. A section is always
-.BR FORMAT=records ,
-and one naming no store writes
+it takes from the lines before the first section, and one naming no store
+writes
 .IB STEM \- CHANNEL\fR,
 .I STEM
 being the unit's name without its suffix. A connection has one channel for
-its life, named in a records stream's
+its life, named in its stream's
 .B stream\-start
 as
 .BR channel= NAME ,
 which the intake reads before it routes the connection. A connection naming
-no channel, and every text connection, writes the store the lines before
-the first section give. A channel the grant does not list is refused, unless the
-grant sets
+no channel writes the store the lines before the first section give. A
+channel the grant does not list is refused, unless the grant sets
 .BI FALLBACK= SECTION
 before its first section. Channel names are letters, digits,
 .B \-
@@ -4180,11 +4175,9 @@ That replaces a
 .B timberfs\-log@
 pair, and its
 .B SocketGroup=
-drop\-in, per producer. A service whose output is its log needs no change
-but
-.B StandardOutput=file:/run/timberfs/intake.sock
-(and a grant with
-.BR FORMAT=text ).
+drop\-in, per producer that writes
+.BR timberfs\-records (5),
+and a grant can split one unit across several stores by channel.
 The service keeps its connections across a restart in systemd's file
 descriptor store, as the FIFO pairs keep theirs by holding the FIFO open.
 .PP

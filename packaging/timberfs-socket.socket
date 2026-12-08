@@ -12,8 +12,8 @@
 # once that process has exited; a producer that writes and exits before the
 # first connection has started the service would be refused.
 #
-# Then point a producer at /run/timberfs/intake.sock, or send an unmodified
-# service's stdout there with StandardOutput=file:/run/timberfs/intake.sock.
+# Then point a producer that writes timberfs-records(5) at
+# /run/timberfs/intake.sock.
 
 [Unit]
 Description=timberfs socket intake
