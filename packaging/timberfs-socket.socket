@@ -1,0 +1,29 @@
+# Systemd socket for the socket intake (see timberfs-socket.service).
+#
+# One unix socket for every producer on this host. Who may write, and into
+# which store, is decided per connection by the connecting process's systemd
+# unit and /etc/timberfs/socket.d/unit/<unit>.conf, not by this socket's
+# mode — so it is world-connectable, and a unit without a grant is refused.
+#
+#   systemctl enable --now timberfs-socket.socket timberfs-socket.service
+#
+# Enable the service too, so it is running before producers connect. A
+# connection is identified by reading its process's cgroup, which is gone
+# once that process has exited; a producer that writes and exits before the
+# first connection has started the service would be refused.
+#
+# Then point a producer at /run/timberfs/intake.sock, or send an unmodified
+# service's stdout there with StandardOutput=file:/run/timberfs/intake.sock.
+
+[Unit]
+Description=timberfs socket intake
+Documentation=man:timberfs(1)
+
+[Socket]
+ListenStream=/run/timberfs/intake.sock
+SocketMode=0666
+Accept=no
+FileDescriptorName=listen
+
+[Install]
+WantedBy=sockets.target

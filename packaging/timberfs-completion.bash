@@ -20,7 +20,7 @@ _timberfs() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
 
-    local subcommands="mount umount create set append import export query info index list identity reindex trim rotate feed tally forest follower forward-intake otlp-intake incus-intake frames-intake frames-send"
+    local subcommands="mount umount create set append import export query info index list identity reindex trim rotate feed tally forest follower forward-intake otlp-intake socket-intake incus-intake frames-intake frames-send"
     local follower_verbs="create list status update delete run"
     local forest_verbs="create list remove"
 
@@ -109,7 +109,7 @@ _timberfs() {
         --keep | --drain-every | --idle | --timeout | --from-chunk | --wait-for-writer | \
         --deadline | --positions | --batch-size | --follow-from | --delete-empty | \
         --look-in | --etc | --extractor | --metric | --width | --grace | \
-        --provision | --run)
+        --provision | --run | --state)
         COMPREPLY=($(compgen -f -- "$cur"))
         return 0
         ;;

@@ -1,0 +1,57 @@
+# The socket intake's configuration (timberfs-socket.service).
+#
+# Two kinds of file, both read when a connection arrives, so an edit takes
+# effect for the next connection without a restart:
+#
+#   /etc/timberfs/socket.conf                  defaults for every grant
+#   /etc/timberfs/socket.d/unit/<unit>.conf    one unit's grant
+#
+# A unit with no grant file is refused. The directory is root's, so a file
+# existing is what lets that unit write; a package can ship one for its own
+# service, and removing it revokes the grant.
+
+# --- /etc/timberfs/socket.conf ---------------------------------------------
+
+# The forest a grant's store is found or created in, by the name
+# `timberfs forest list` shows. Default: default.
+#FOREST=default
+
+# records: the producer writes a timberfs-records(5) stream.
+# text: lines, each stamped when it arrives.
+# Default: records.
+#FORMAT=records
+
+# Properties a store is CREATED with, as KEY=VALUE pairs: retain=90d,
+# retain_size=50G, index=true, wal=true, or any free-form label. An existing
+# store keeps what it declares. A grant that states its own DECLARE replaces
+# this one wholly.
+#DECLARE=index=true retain=90d
+
+# --- /etc/timberfs/socket.d/unit/nginx.service.conf ------------------------
+
+# An empty file is a complete grant: nginx.service writes the store `nginx`
+# in the default forest, as records. Every key below is optional.
+#
+#FORMAT=text
+
+# Name the store yourself (default: the unit's name without its suffix)...
+#STORE=web
+#FOREST=default
+
+# ...or give its full path...
+#STORE_PATH=/srv/logs/web/web.log
+
+# ...or find an existing store by its labels. Exactly one store in the
+# forest must match, or the unit is refused; a selector never creates one.
+#SELECT=[service=web,env=prod]
+
+# --- /etc/timberfs/socket.d/unit/worker@.service.conf ----------------------
+
+# A template's file grants every instance that has no file of its own.
+# %i is the instance (as systemd escapes it), so each gets its own store:
+#
+#STORE=worker-%i
+# or
+#STORE_PATH=/var/log/timberfs/worker/%i.log
+# or
+#SELECT=[service=worker,instance=%i]

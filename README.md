@@ -114,6 +114,17 @@ timberfs file-intake exim --check      # declare, converge, say what resolved
 systemctl enable --now timberfs-file@exim
 ```
 
+**a3) One socket for every service** — `timberfs socket-intake` writes each
+connection on `/run/timberfs/intake.sock` to the store of the systemd unit that
+made it, and a unit writes only if `/etc/timberfs/socket.d/unit/<unit>.conf`
+grants it. An unmodified service needs only `StandardOutput=file:` pointing at
+the socket:
+
+```sh
+systemctl enable --now timberfs-socket.socket timberfs-socket.service
+echo FORMAT=text > /etc/timberfs/socket.d/unit/myapp.service.conf
+```
+
 **b) Pipe it** — if the producer can write to a pipe, cut the plain file
 out entirely (svlogd-style, retention built in):
 
@@ -165,7 +176,7 @@ lands in its own store — pre-created by the operator, or minted on
 first sight with `--auto-create` (the Docker-host mode); a `chunk` id is
 acked only once durable in the
 `.sap` write-ahead sidecar (acks at fsync rate, chunks stay full-size)
-(at-least-once, like the socket intake above):
+(at-least-once, like the FIFO intake above):
 
 ```sh
 timberfs forward-intake --forest default &

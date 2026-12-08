@@ -226,14 +226,14 @@ pub fn writer_conflict(dir: &Path, name: &str, wait_secs: f64) -> String {
     )
 }
 
-fn say(notices: Vec<Notice>) {
+pub(crate) fn say(notices: Vec<Notice>) {
     for n in notices {
         crate::note::emit(n.level, format_args!("{}", n.message));
     }
 }
 
 /// Print what a [`Writer`] reports, exiting on a store that needs a reopen.
-fn report_tick(name: &str, tick: Tick) {
+pub(crate) fn report_tick(name: &str, tick: Tick) {
     say(tick.notices);
     for e in tick.errors {
         store::exit_if_broken(&e.error);
@@ -257,7 +257,7 @@ fn report_dropped(name: &str, stats: &store::RotateStats) {
     );
 }
 
-fn run_index_job(name: &str, job: Option<IndexJob>, failed: &str) {
+pub(crate) fn run_index_job(name: &str, job: Option<IndexJob>, failed: &str) {
     if let Some(job) = job {
         let (result, notices) = job.run();
         say(notices);

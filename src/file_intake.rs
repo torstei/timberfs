@@ -495,7 +495,7 @@ fn tail(entry: &Entry) -> anyhow::Result<()> {
     )
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
