@@ -2548,8 +2548,9 @@ three processes for the same three
 .PP
 Receive
 .BR timberfs\-records (5)
-streams on ONE unix socket, for every producer on the host, and write each
-connection to the store of the systemd unit that made it. A stream keeps
+streams on ONE unix socket, for every producer on the host and in its LXC
+containers, and write each connection to the store of the systemd unit or
+container that made it. A stream keeps
 the write window each entry states. It reads no other format: a stream that
 does not open as records is refused, and a producer of plain text keeps a
 FIFO intake or
@@ -2683,13 +2684,14 @@ instance its own store
 is a literal
 .BR % .
 .PP
-.B One store takes one unit.
+.B One store takes one writer.
 A second unit routed to a store another unit writes is refused, and so is a
 unit routed to a container's store or the other way round. The writer is
 recorded in the store's manifest, as the unit's name or
 .BI lxc: NAME\fR,
-so that holds across restarts and against any other intake. Keeping two grants from naming one
-store is the operator's job; this is what they see when they get it wrong.
+so that holds across restarts and against any other intake. Keeping two
+grants from naming one store is the operator's job; this is what they see
+when they get it wrong.
 Several connections from ONE unit (worker processes) share its store and are
 interleaved a whole record at a time.
 .PP
@@ -2789,7 +2791,14 @@ The console is the
 channel: boot output, a crashing JVM's fatal log, whatever a process
 writes on its way down. An application that ships its own logs is better
 served by
-.BR otlp\-intake ;
+.BR otlp\-intake ,
+or, writing
+.BR timberfs\-records (5),
+by
+.B socket\-intake
+under an
+.IB /etc/timberfs/socket.d/lxc/ NAME .conf
+grant;
 this is for the output that arrives when the application's own logging is
 already dead. Incus keeps only the last 128 KiB of it, in a ring buffer
 that wraps in silence, so what is not collected is not recoverable.

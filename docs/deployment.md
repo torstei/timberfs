@@ -370,12 +370,13 @@ labels, and ships the grant beside it, and the intake opens what exists. A
 `STORE` or `STORE_PATH` store that does not exist yet is created with the
 grant's `DECLARE` and `host`. An existing store keeps what it declares.
 
-**One store takes one unit,** though one unit may write several (see channels
-below). A second unit routed to a store another unit writes is refused, and so
-is a unit routed to a container's store or the other way round. The writer is
-recorded in the store's manifest (`timberfs.routed_from`: the unit's name, or
-`lxc:<name>`), so this holds across restarts and against the other intakes. Keeping two grants from naming one store is the
-operator's job; the refusal is what they see when they get it wrong. Several
+**One store takes one writer,** though one unit may write several (see
+channels below). A second unit routed to a store another unit writes is
+refused, and so is a unit routed to a container's store or the other way round.
+The writer is recorded in the store's manifest (`timberfs.routed_from`: the
+unit's name, or `lxc:<name>`), so this holds across restarts and against the
+other intakes. Keeping two grants from naming one store is the operator's job;
+the refusal is what they see when they get it wrong. Several
 connections from one unit (worker processes) share its store, interleaved a
 record at a time in arrival order. That is a change from a FIFO per producer,
 where one stream is one writer's.
@@ -1214,7 +1215,10 @@ itself. The verb names (`frames-intake`, `frames-send`) are provisional.
 
 The one intake that goes *out* rather than being connected to: it opens the
 local incus unix socket, attaches to each instance's live console, and follows
-incus's lifecycle events so an instance started later is tapped too.
+incus's lifecycle events so an instance started later is tapped too. It takes
+what a container prints; records an application in a container writes itself go
+through the socket intake under a `socket.d/lxc/` grant (see *Containers*
+above).
 
 ```sh
 systemctl enable --now timberfs-incus.service
