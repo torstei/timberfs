@@ -5564,16 +5564,25 @@ socket_intake_setup() {
     mkdir -p "$SOCK_GRANTS"
     cat > /usr/local/bin/vm-socksend <<'PYEOF'
 #!/usr/bin/env python3
-# file PATH: send a file. count N PAUSE: send "line I" N times.
+# file PATH: send a file as it is. entries TEXT...: a records stream, one
+# entry per argument. count N PAUSE: a records stream of "line I", N times.
 import socket, sys, time
+def entry(text):
+    data = text.encode() + b"\n"
+    return b"\x1eentry\x1flen=%d\x00" % len(data) + data + b"\x00"
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect("/run/timberfs/intake.sock")
 if sys.argv[1] == "file":
     s.sendall(open(sys.argv[2], "rb").read())
 else:
-    for i in range(int(sys.argv[2])):
-        s.sendall(b"line %d\n" % i)
-        time.sleep(float(sys.argv[3]))
+    s.sendall(b"\x1estream-start\x1fv=1\x00")
+    if sys.argv[1] == "entries":
+        for text in sys.argv[2:]:
+            s.sendall(entry(text))
+    else:
+        for i in range(int(sys.argv[2])):
+            s.sendall(entry("line %d" % i))
+            time.sleep(float(sys.argv[3]))
 s.close()
 PYEOF
     chmod +x /usr/local/bin/vm-socksend
@@ -5605,9 +5614,8 @@ socket_intake_wait_for() {
 }
 
 socket_intake_a_granted_unit_writes_its_store() {
-    echo FORMAT=text > "$SOCK_GRANTS/vmsock-a.service.conf"
-    printf 'alpha\nbeta\n' > /tmp/sock-a.txt
-    socket_intake_produce vmsock-a file /tmp/sock-a.txt || return 1
+    : > "$SOCK_GRANTS/vmsock-a.service.conf"
+    socket_intake_produce vmsock-a entries alpha beta || return 1
     local store=/var/log/timberfs/vmsock-a/vmsock-a.log
     socket_intake_wait_for "$store" "$(printf 'alpha\nbeta')" || return 1
     jq -e '."timberfs.routed_from" == "vmsock-a.service" and (.host | length > 0)' \
@@ -5615,9 +5623,8 @@ socket_intake_a_granted_unit_writes_its_store() {
 }
 
 socket_intake_an_ungranted_unit_is_refused_once() {
-    printf 'not mine\n' > /tmp/sock-none.txt
-    socket_intake_produce vmsock-none file /tmp/sock-none.txt || true
-    socket_intake_produce vmsock-none file /tmp/sock-none.txt || true
+    socket_intake_produce vmsock-none entries "not mine" || true
+    socket_intake_produce vmsock-none entries "not mine" || true
     sleep 1
     local said
     said=$(journalctl -u timberfs-socket.service --no-pager | grep -c 'refusing vmsock-none.service')
@@ -5639,19 +5646,18 @@ PYEOF
 }
 
 socket_intake_a_template_gives_each_instance_its_store() {
-    printf 'STORE_PATH=/var/log/timberfs/vmsock-tpl/%%i.log\nFORMAT=text\n' \
+    printf 'STORE_PATH=/var/log/timberfs/vmsock-tpl/%%i.log\n' \
         > "$SOCK_GRANTS/vmsock-tpl@.service.conf"
     local i
     for i in one two; do
-        echo "from $i" > "/tmp/sock-$i.txt"
-        socket_intake_produce "vmsock-tpl@$i" file "/tmp/sock-$i.txt" || return 1
+        socket_intake_produce "vmsock-tpl@$i" entries "from $i" || return 1
     done
     socket_intake_wait_for /var/log/timberfs/vmsock-tpl/one.log "from one" || return 1
     socket_intake_wait_for /var/log/timberfs/vmsock-tpl/two.log "from two"
 }
 
 socket_intake_a_restart_keeps_the_connection() {
-    echo FORMAT=text > "$SOCK_GRANTS/vmsock-long.service.conf"
+    : > "$SOCK_GRANTS/vmsock-long.service.conf"
     local n=400
     # One connection for the whole run, across a restart and a SIGTERM that
     # Restart=always recovers from. The producer fails on EPIPE, which a
@@ -5676,17 +5682,33 @@ socket_intake_a_restart_keeps_the_connection() {
     journalctl -u timberfs-socket.service --no-pager | grep -q 'resuming 1 connection'
 }
 
-socket_intake_an_unmodified_service_logs_through_stdout() {
-    echo FORMAT=text > "$SOCK_GRANTS/vmsock-stdout.service.conf"
-    # The service stays up a moment, as one that logs does: a peer that has
-    # exited before it is accepted cannot be identified, which is not what
-    # this asks. What it asks is whether systemd connects from the service's
-    # own cgroup; if not, the refusal names the manager's.
-    systemd-run --quiet --wait --collect --unit=vmsock-stdout \
-        -p StandardOutput=file:"$SOCK" /bin/sh -c 'echo from stdout; echo second line; sleep 2' \
-        || { journalctl -u vmsock-stdout --no-pager; return 1; }
-    socket_intake_wait_for /var/log/timberfs/vmsock-stdout/vmsock-stdout.log \
-        "$(printf 'from stdout\nsecond line')"
+socket_intake_channels_split_one_unit_across_stores() {
+    cat > "$SOCK_GRANTS/vmsock-ch.service.conf" <<'EOF2'
+FALLBACK=rest
+
+[audit]
+
+[rest]
+EOF2
+    # A records stream names its channel; one the grant lacks takes FALLBACK,
+    # and one naming none writes the preamble's store.
+    python3 - <<'PYEOF' || return 1
+for channel in ("audit", "unlisted", None):
+    out = b"\x1estream-start\x1fv=1"
+    if channel:
+        out += b"\x1fchannel=%s" % channel.encode()
+    out += b"\x00"
+    line = b"via %s\n" % (channel or "none").encode()
+    out += b"\x1eentry\x1flen=%d\x00" % len(line) + line + b"\x00"
+    open("/tmp/sock-ch-%s.bin" % (channel or "none"), "wb").write(out)
+PYEOF
+    local c
+    for c in audit unlisted none; do
+        socket_intake_produce vmsock-ch file "/tmp/sock-ch-$c.bin" || return 1
+    done
+    socket_intake_wait_for /var/log/timberfs/vmsock-ch-audit/vmsock-ch-audit.log "via audit" || return 1
+    socket_intake_wait_for /var/log/timberfs/vmsock-ch-rest/vmsock-ch-rest.log "via unlisted" || return 1
+    socket_intake_wait_for /var/log/timberfs/vmsock-ch/vmsock-ch.log "via none"
 }
 
 run_test "socket-intake: socket and service enabled, world-connectable" socket_intake_setup
@@ -5695,7 +5717,7 @@ run_test "socket-intake: a unit without a grant is refused, logged once" socket_
 run_test "socket-intake: a records stream lands entry by entry" socket_intake_a_records_stream_lands
 run_test "socket-intake: a template grant gives each instance its store" socket_intake_a_template_gives_each_instance_its_store
 run_test "socket-intake: restarts keep the connection, nothing lost" socket_intake_a_restart_keeps_the_connection
-run_test "socket-intake: StandardOutput=file: is identified as the service" socket_intake_an_unmodified_service_logs_through_stdout
+run_test "socket-intake: channels split one unit across stores" socket_intake_channels_split_one_unit_across_stores
 
 run_test "upgrade: appender self-exits, systemd restarts it on the new binary" binary_upgrade_restarts_appender
 run_test "upgrade: mount self-exits, remounts on the new binary" binary_upgrade_restarts_mount

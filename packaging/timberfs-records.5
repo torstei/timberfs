@@ -107,6 +107,18 @@ claim to be. A caller reads these to size its next page instead of
 learning the ceiling from an answer that came back short). The selection
 echo and the stage list let a downstream tool record the full lineage of
 what it consumed.
+.IP
+A stream WRITTEN to
+.B timberfs socket\-intake
+may add
+.B channel
+(which of the connecting unit's stores it writes \(em a section of the
+unit's grant, see
+.BR timberfs (1)).
+Letters, digits,
+.B \-
+and
+.BR _ .
 .TP
 .B source
 One per input, in argument order, before any entries. Fields:
