@@ -822,8 +822,9 @@ link [`timberfs-core`](timberfs-core/README.md) instead of running one
 
 One release below that floor gets its own package, `timberfs-bionic`, from
 the same repository — built against glibc 2.27 and depending on `fuse3 |
-fuse`, since bionic has no fuse3. It `Provides: timberfs` and conflicts with
-it, so the two are alternatives rather than an upgrade path:
+fuse`, since bionic has no fuse3. It `Provides: timberfs` at its own version,
+so a package can depend on `timberfs (>= X)`, and conflicts with it, so the
+two are alternatives rather than an upgrade path:
 
 ```sh
 sudo apt install timberfs-bionic
