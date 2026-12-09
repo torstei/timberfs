@@ -375,8 +375,9 @@ A package does not have to wait for the first connection to create it:
 every store that peer's grant declares, channels included, exactly as the
 intake would, so a store written seldom, an error log for instance, has its
 identity and retention from install time. Without a peer it reads every grant
-file, except a template's, which names no instance. A store that exists is left
-alone, and a `SELECT` grant creates none.
+file. A template, named or found, is skipped: it names no instance. A store that
+exists is left alone, unless another peer is recorded as its writer, which is an
+error as it is for the intake. A `SELECT` grant creates none.
 
 **One store takes one writer,** though one unit may write several (see
 channels below). A second unit routed to a store another unit writes is

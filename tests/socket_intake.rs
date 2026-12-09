@@ -420,6 +420,27 @@ fn create_makes_the_declared_stores_and_leaves_existing_ones() {
     assert!(again.status.success(), "{again:?}");
     assert_eq!(said.matches("exists").count(), 2, "{said}");
 
+    // A template named outright is skipped as it is when scanning.
+    let tpl = create(&etc, &["worker@.service"]);
+    assert!(tpl.status.success(), "{tpl:?}");
+    assert!(
+        String::from_utf8_lossy(&tpl.stdout).contains("worker@.service: skipped"),
+        "{tpl:?}"
+    );
+
+    // A store another peer writes is not `exists` for this one: the intake
+    // would refuse it, so this does too.
+    unit(
+        "intruder.service",
+        format!("STORE_PATH={}/exim/main.log\n", logs.display()),
+    );
+    let taken = create(&etc, &["intruder.service"]);
+    assert!(!taken.status.success(), "{taken:?}");
+    assert!(
+        String::from_utf8_lossy(&taken.stderr).contains("one store takes one source"),
+        "{taken:?}"
+    );
+
     // A peer with no grant, named outright, is an error.
     let none = create(&etc, &["nobody.service"]);
     assert!(!none.status.success());

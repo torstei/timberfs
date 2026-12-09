@@ -2782,7 +2782,8 @@ yet, each with the identity, retention, labels and
 the intake would give it on the peer's first connection, and the peer
 recorded as its writer. A package runs it at install time, so a store that is
 seldom written, an error log for instance, exists with its retention before
-anything writes to it. A store that exists is left as it is. A
+anything writes to it. A store that exists is left as it is, unless another
+peer is recorded as its writer, which is an error as it is for the intake. A
 .B SELECT
 grant creates none, and is an error when its store is missing.
 .PP
@@ -2792,7 +2793,8 @@ is a unit (\fBnginx.service\fR, \fBworker@a.service\fR, which takes its
 template's grant) or a container (\fBlxc:web01\fR), and must have a grant
 file. With none, every grant file under
 .I DIR
-is read, except a template's, which names no instance. It prints what it
+is read. A template (\fBworker@.service\fR), named or found, is skipped: it
+names no instance. It prints what it
 created and found, and exits non\-zero if any store could not be created.
 .SS incus\-intake
 .B timberfs incus\-intake

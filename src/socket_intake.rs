@@ -764,9 +764,8 @@ fn store_declarations(host: &str, target: &Target) -> anyhow::Result<Declaration
     Ok(d)
 }
 
-/// Every peer with a grant file under `etc`, and whether the file is a
-/// template's (which names no one instance).
-fn granted_peers(etc: &Path) -> anyhow::Result<Vec<(Peer, bool)>> {
+/// Every peer with a grant file under `etc`.
+fn granted_peers(etc: &Path) -> anyhow::Result<Vec<Peer>> {
     let mut peers = Vec::new();
     for dir in [UNIT_DIR, LXC_DIR] {
         let dir = etc.join(CONF_DIR).join(dir);
@@ -786,17 +785,14 @@ fn granted_peers(etc: &Path) -> anyhow::Result<Vec<(Peer, bool)>> {
                 Unit::parse(id).map(Peer::Unit)
             };
             match peer {
-                Ok(peer) => {
-                    let template = matches!(&peer, Peer::Unit(u) if u.is_template());
-                    peers.push((peer, template));
-                }
+                Ok(peer) => peers.push(peer),
                 Err(e) => {
                     crate::warning!("timberfs: {}: ignored: {e:#}", dir.join(&file).display())
                 }
             }
         }
     }
-    peers.sort_by_key(|(p, _)| p.id());
+    peers.sort_by_key(Peer::id);
     Ok(peers)
 }
 
@@ -815,7 +811,7 @@ pub fn cmd_socket_intake_create(opts: &CreateOpts) -> anyhow::Result<()> {
     let peers = if explicit {
         opts.peers
             .iter()
-            .map(|id| Peer::parse(id).map(|p| (p, false)))
+            .map(|id| Peer::parse(id))
             .collect::<anyhow::Result<Vec<_>>>()?
     } else {
         granted_peers(&opts.etc)?
@@ -823,8 +819,8 @@ pub fn cmd_socket_intake_create(opts: &CreateOpts) -> anyhow::Result<()> {
     let host = crate::file_intake::hostname();
     let options = Options::default();
     let mut failed = 0usize;
-    for (peer, template) in peers {
-        if template {
+    for peer in peers {
+        if matches!(&peer, Peer::Unit(u) if u.is_template()) {
             println!("{peer}: skipped, a template names no instance");
             continue;
         }
@@ -863,6 +859,7 @@ fn create_store(grant: &Grant, peer: &Peer, host: &str, options: &Options) -> an
     let target = resolve(grant, peer, crate::forest::dir_of)?;
     let path = target.path();
     if crate::format::rings_path(&target.dir, &target.name).exists() {
+        claim(&target.dir, &target.name, &peer.id())?;
         println!("{peer}: {} exists", path.display());
         return Ok(());
     }
