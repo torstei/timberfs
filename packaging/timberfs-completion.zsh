@@ -53,6 +53,7 @@ _timberfs_commands() {
         'forward-intake:receive the Fluentd Forward protocol over TCP'
         'otlp-intake:receive OTLP/HTTP logs from OpenTelemetry senders'
         'socket-intake:receive each systemd unit'\''s or LXC container'\''s logs on one unix socket'
+        'socket-intake-create:create the stores the socket intake grants declare'
     )
     _describe -t commands 'timberfs subcommand' subcommands
 }

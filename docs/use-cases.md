@@ -237,6 +237,11 @@ it. A stream that names `channel=audit` in its `stream-start` writes
 `checkout-audit`, with its own retention. A producer that writes only plain
 text uses a FIFO intake or `file-intake` instead.
 
+A package can create the stores at install time rather than at the first
+connection, which is what a seldom-written error log wants:
+`timberfs socket-intake-create checkout.service` makes `checkout` and
+`checkout-audit` with their declared retention, and leaves any that exist.
+
 *Why not a `timberfs-log@` pair per service:* that is a FIFO, a process and a
 `SocketGroup=` drop-in for every producer. Here it is one process, and the
 grant file is the access decision: the peer is identified by its unit, which it

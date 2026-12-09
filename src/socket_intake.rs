@@ -743,6 +743,143 @@ pub fn resolve(
     }
 }
 
+/// What a store is created with: the host, then the grant's DECLARE.
+fn store_declarations(host: &str, target: &Target) -> anyhow::Result<Declarations> {
+    let mut d = Declarations::default();
+    if !host.is_empty() {
+        d.properties.insert("host".into(), host.to_string());
+    }
+    for word in &target.declare {
+        let (k, v) = word.split_once('=').expect("checked when parsed");
+        match k {
+            "wal" => d.wal = v == "true",
+            "index" => d.index = v == "true",
+            "retain" => d.retain = Some(v.to_string()),
+            "retain_size" => d.retain_size = Some(v.to_string()),
+            _ => {
+                d.properties.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    Ok(d)
+}
+
+/// Every peer with a grant file under `etc`.
+fn granted_peers(etc: &Path) -> anyhow::Result<Vec<Peer>> {
+    let mut peers = Vec::new();
+    for dir in [UNIT_DIR, LXC_DIR] {
+        let dir = etc.join(CONF_DIR).join(dir);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+        for entry in entries {
+            let file = entry?.file_name();
+            let Some(id) = file.to_str().and_then(|f| f.strip_suffix(".conf")) else {
+                continue;
+            };
+            let peer = if dir.ends_with(LXC_DIR) {
+                Peer::lxc(id)
+            } else {
+                Unit::parse(id).map(Peer::Unit)
+            };
+            match peer {
+                Ok(peer) => peers.push(peer),
+                Err(e) => {
+                    crate::warning!("timberfs: {}: ignored: {e:#}", dir.join(&file).display())
+                }
+            }
+        }
+    }
+    peers.sort_by_key(Peer::id);
+    Ok(peers)
+}
+
+pub struct CreateOpts {
+    pub etc: PathBuf,
+    /// Peers by [`Peer::id`]; none means every peer with a grant file.
+    pub peers: Vec<String>,
+}
+
+/// Create each store the grants declare that does not exist yet, as the
+/// intake would on the peer's first connection, so its identity and
+/// retention are in place before anything writes. An existing store is
+/// left as it is.
+pub fn cmd_socket_intake_create(opts: &CreateOpts) -> anyhow::Result<()> {
+    let explicit = !opts.peers.is_empty();
+    let peers = if explicit {
+        opts.peers
+            .iter()
+            .map(|id| Peer::parse(id))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        granted_peers(&opts.etc)?
+    };
+    let host = crate::file_intake::hostname();
+    let options = Options::default();
+    let mut failed = 0usize;
+    for peer in peers {
+        if matches!(&peer, Peer::Unit(u) if u.is_template()) {
+            println!("{peer}: skipped, a template names no instance");
+            continue;
+        }
+        let grant = match find_grant(&opts.etc, &peer) {
+            Ok(Some(g)) => g,
+            Ok(None) if explicit => {
+                eprintln!(
+                    "timberfs: {peer}: no grant file under {}",
+                    opts.etc.display()
+                );
+                failed += 1;
+                continue;
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("timberfs: {peer}: {e:#}");
+                failed += 1;
+                continue;
+            }
+        };
+        let grants = std::iter::once(&grant.main).chain(grant.channels.values());
+        for g in grants {
+            if let Err(e) = create_store(g, &peer, &host, &options) {
+                eprintln!("timberfs: {peer}: {e:#}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} store(s) not created");
+    }
+    Ok(())
+}
+
+fn create_store(grant: &Grant, peer: &Peer, host: &str, options: &Options) -> anyhow::Result<()> {
+    let target = resolve(grant, peer, crate::forest::dir_of)?;
+    let path = target.path();
+    if crate::format::rings_path(&target.dir, &target.name).exists() {
+        claim(&target.dir, &target.name, &peer.id())?;
+        println!("{peer}: {} exists", path.display());
+        return Ok(());
+    }
+    if !target.may_create {
+        bail!(
+            "{} does not exist, and a selector never creates one",
+            path.display()
+        );
+    }
+    let writer =
+        Writer::open(&path, options, &store_declarations(host, &target)?).map_err(|e| {
+            crate::append::say(e.notices);
+            anyhow::anyhow!("{}: {}", path.display(), e.reason)
+        })?;
+    claim(&target.dir, &target.name, &peer.id())?;
+    crate::append::report_tick(&path.display().to_string(), writer.close());
+    println!("{peer}: {} created", path.display());
+    Ok(())
+}
+
 /// Entries a store's queue holds before the connections writing it stop
 /// reading, so their peers' sockets fill: the backpressure a full FIFO
 /// gives.
@@ -1186,11 +1323,15 @@ impl Server {
         if !target.may_create && !crate::format::rings_path(&target.dir, &target.name).exists() {
             bail!("{} does not exist", path.display());
         }
-        let writer =
-            Writer::open(&path, &self.options, &self.declarations(&target)?).map_err(|e| {
-                crate::append::say(e.notices);
-                anyhow::anyhow!("{}: {}", path.display(), e.reason)
-            })?;
+        let writer = Writer::open(
+            &path,
+            &self.options,
+            &store_declarations(&self.host, &target)?,
+        )
+        .map_err(|e| {
+            crate::append::say(e.notices);
+            anyhow::anyhow!("{}: {}", path.display(), e.reason)
+        })?;
         claim(&target.dir, &target.name, &id)?;
         crate::note!("timberfs: socket intake: {id} writes {}", path.display());
         let (tx, rx) = sync_channel(LANE_DEPTH);
@@ -1204,27 +1345,6 @@ impl Server {
             },
         );
         Ok(tx)
-    }
-
-    /// What a store is created with: the host, then the grant's DECLARE.
-    fn declarations(&self, target: &Target) -> anyhow::Result<Declarations> {
-        let mut d = Declarations::default();
-        if !self.host.is_empty() {
-            d.properties.insert("host".into(), self.host.clone());
-        }
-        for word in &target.declare {
-            let (k, v) = word.split_once('=').expect("checked when parsed");
-            match k {
-                "wal" => d.wal = v == "true",
-                "index" => d.index = v == "true",
-                "retain" => d.retain = Some(v.to_string()),
-                "retain_size" => d.retain_size = Some(v.to_string()),
-                _ => {
-                    d.properties.insert(k.to_string(), v.to_string());
-                }
-            }
-        }
-        Ok(d)
     }
 
     /// Flush and close every store.

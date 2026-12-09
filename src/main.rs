@@ -932,6 +932,21 @@ enum Command {
         #[arg(long)]
         exit_on_upgrade: bool,
     },
+    /// Create the stores that socket-intake grants declare and that do not
+    /// exist yet, with the retention and identity the intake would give them
+    /// on a first connection, so a package can do it at install time. An
+    /// existing store is left alone; a grant that selects a store by labels
+    /// creates none. With no PEER, every grant file is read.
+    #[command(name = "socket-intake-create")]
+    SocketIntakeCreate {
+        /// Where socket.conf and socket.d live
+        #[arg(long, value_name = "DIR", default_value = "/etc/timberfs")]
+        etc: PathBuf,
+        /// A unit (`nginx.service`, `worker@a.service`) or container
+        /// (`lxc:web01`) whose grant to create the stores of
+        #[arg(value_name = "PEER")]
+        peers: Vec<String>,
+    },
     /// Tap the consoles of incus containers into timberfs, over the local
     /// incus unix socket. The console is the "everything else" channel —
     /// boot output, a crashing JVM's fatal log, whatever a process writes
@@ -1845,6 +1860,11 @@ fn run() -> anyhow::Result<()> {
             state,
             exit_on_upgrade,
         })?,
+        Command::SocketIntakeCreate { etc, peers } => {
+            timberfs::socket_intake::cmd_socket_intake_create(
+                &timberfs::socket_intake::CreateOpts { etc, peers },
+            )?
+        }
         Command::IncusIntake {
             forest,
             into_dir,
