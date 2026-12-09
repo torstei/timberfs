@@ -366,3 +366,61 @@ fn a_channel_named_in_stream_start_survives_a_restart() {
         .collect();
     assert!(!files.iter().any(|f| f.starts_with("main")), "{files:?}");
 }
+
+fn create(etc: &Path, peers: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_timberfs"))
+        .args(["socket-intake-create", "--etc"])
+        .arg(etc)
+        .args(peers)
+        .env("TIMBERFS_FOLLOWERS", etc.join("no-followers"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn create_makes_the_declared_stores_and_leaves_existing_ones() {
+    let s = Scratch::new("create");
+    let etc = s.0.join("etc");
+    let logs = s.0.join("logs");
+    let unit = |name: &str, text: String| {
+        let file = Peer::parse(name).unwrap().grant_file(&etc);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    unit(
+        "exim.service",
+        format!(
+            "STORE_PATH={0}/exim/main.log\nDECLARE=retain=90d app=mail\n\n[reject]\nSTORE_PATH={0}/exim/reject.log\nDECLARE=retain=365d\n",
+            logs.display()
+        ),
+    );
+    unit("worker@.service", "STORE=worker-%i\n".to_string());
+    std::fs::write(etc.join("socket.conf"), "").unwrap();
+
+    let out = create(&etc, &[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains("worker@.service: skipped"), "{said}");
+    for (dir, name) in [("exim", "main.log"), ("exim", "reject.log")] {
+        assert!(
+            timberfs::format::rings_path(&logs.join(dir), name).exists(),
+            "{name} not created"
+        );
+    }
+    let manifest = timberfs::bark::load(&logs.join("exim"), "reject.log").unwrap();
+    assert_eq!(manifest[timberfs::bark::ROUTED_FROM], "exim.service");
+    assert!(
+        format!("{manifest:?}").contains("365d"),
+        "retention declared: {manifest:?}"
+    );
+
+    // A second run finds both and leaves them as they are.
+    let again = create(&etc, &["exim.service"]);
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(said.matches("exists").count(), 2, "{said}");
+
+    // A peer with no grant, named outright, is an error.
+    let none = create(&etc, &["nobody.service"]);
+    assert!(!none.status.success());
+}

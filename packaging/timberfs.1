@@ -116,6 +116,11 @@ timberfs \- append-only, transparently compressed, write-time-indexed filesystem
 .RB [ \-\-listen
 .IR PATH ]
 .br
+.B timberfs socket\-intake\-create
+.RB [ \-\-etc
+.IR DIR ]
+.RI [ PEER ]...
+.br
 .B timberfs otlp\-intake
 .B \-\-forest
 .I NAME
@@ -2765,6 +2770,30 @@ logging for its lifetime does not. On a kernel before 6.5 (no
 .BR SO_PEERPIDFD )
 a peer that exits between connecting and being accepted, and whose pid is
 reused at once, could be read as the new process.
+.SS socket\-intake\-create
+.B timberfs socket\-intake\-create
+.RB [ \-\-etc
+.IR DIR ]
+.RI [ PEER ]...
+.PP
+creates the stores the socket intake's grants declare and that do not exist
+yet, each with the identity, retention, labels and
+.B host
+the intake would give it on the peer's first connection, and the peer
+recorded as its writer. A package runs it at install time, so a store that is
+seldom written, an error log for instance, exists with its retention before
+anything writes to it. A store that exists is left as it is. A
+.B SELECT
+grant creates none, and is an error when its store is missing.
+.PP
+Each
+.I PEER
+is a unit (\fBnginx.service\fR, \fBworker@a.service\fR, which takes its
+template's grant) or a container (\fBlxc:web01\fR), and must have a grant
+file. With none, every grant file under
+.I DIR
+is read, except a template's, which names no instance. It prints what it
+created and found, and exits non\-zero if any store could not be created.
 .SS incus\-intake
 .B timberfs incus\-intake
 .BI \-\-forest " NAME"

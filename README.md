@@ -123,6 +123,7 @@ library can do for it, and names a channel when one unit needs several stores:
 ```sh
 systemctl enable --now timberfs-socket.socket timberfs-socket.service
 touch /etc/timberfs/socket.d/unit/myapp.service.conf     # myapp writes `myapp`
+timberfs socket-intake-create myapp.service              # optional: create its stores now
 ```
 
 **b) Pipe it** — if the producer can write to a pipe, cut the plain file

@@ -370,6 +370,14 @@ labels, and ships the grant beside it, and the intake opens what exists. A
 `STORE` or `STORE_PATH` store that does not exist yet is created with the
 grant's `DECLARE` and `host`. An existing store keeps what it declares.
 
+A package does not have to wait for the first connection to create it:
+`timberfs socket-intake-create checkout.service` (or `lxc:web01`) creates
+every store that peer's grant declares, channels included, exactly as the
+intake would, so a store written seldom, an error log for instance, has its
+identity and retention from install time. Without a peer it reads every grant
+file, except a template's, which names no instance. A store that exists is left
+alone, and a `SELECT` grant creates none.
+
 **One store takes one writer,** though one unit may write several (see
 channels below). A second unit routed to a store another unit writes is
 refused, and so is a unit routed to a container's store or the other way round.
