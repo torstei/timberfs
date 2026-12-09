@@ -64,6 +64,9 @@ done
 sed -i "0,/^version = \".*\"$/s//version = \"$ver\"/" Cargo.toml timberfs-core/Cargo.toml
 # timberfs takes exactly the core it was built with.
 sed -i "/^timberfs-core = /s/version = \"=[^\"]*\"/version = \"=$ver\"/" Cargo.toml
+# timberfs-bionic provides timberfs at its own version; cargo-deb leaves
+# that field as written.
+sed -i "s/^\(provides = \"timberfs (= \)[^)]*)\"/\1$ver)\"/" Cargo.toml
 # The lock's entries for these packages too. Cargo would rewrite that line
 # itself on the next command — it is a record of Cargo.toml, not a
 # constraint — but doing it here keeps the script offline and leaves no

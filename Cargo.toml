@@ -195,8 +195,11 @@ depends = "fuse3, libc6 (>= 2.31)"
 # which is what the compat variant above does to keep plain `timberfs`.
 # `provides` covers a package depending on timberfs; `conflicts` makes the
 # mutual exclusion declared rather than discovered as a file-overwrite
-# error at unpack time.
+# error at unpack time. It is versioned because apt never meets a
+# `timberfs (>= X)` with an unversioned Provides; cargo-deb does not
+# substitute in this field, so scripts/stamp-version.sh rewrites the
+# placeholder below to the package's own version.
 [package.metadata.deb.variants.bionic]
 depends = "libc6 (>= 2.27), fuse3 | fuse"
-provides = "timberfs"
+provides = "timberfs (= 0.0.0)"
 conflicts = "timberfs"
