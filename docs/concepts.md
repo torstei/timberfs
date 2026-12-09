@@ -340,9 +340,10 @@ of the systemd unit or LXC container that made it, read from its cgroup, and
 only a peer with a grant file in `/etc/timberfs/socket.d/unit/` or
 `socket.d/lxc/` may write. It reads the **records stream** only.
 A grant can list sections, each a **channel** with its own store, and a stream
-names its channel in its `stream-start`.
+names its channel in its `stream-start`. `socket-intake-create` makes the
+stores the grants declare before anything connects.
 → [deployment](deployment.md#every-producer-on-one-socket--timberfs-socketsocket--timberfs-socketservice),
-`timberfs(1)` **socket-intake**
+`timberfs(1)` **socket-intake**, **socket-intake-create**
 
 **store** — the unit of everything: one log, its backing pair, its sidecars, its
 declared facts and its identity. In OTLP terms a store *is* a service.
