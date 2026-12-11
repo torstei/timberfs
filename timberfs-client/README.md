@@ -5,7 +5,7 @@ Rust program, through the socket intake or a pipe. The program needs no
 store path, no privileges and no configuration of its own: the socket intake
 identifies who connected and writes the store that peer's grant names. A
 grant is a file in `/etc/timberfs/socket.d/`, in the directory for the kind
-of peer:
+of peer. There are two kinds today, and more may follow:
 
 - a systemd unit: `unit/<unit>.conf`, as `unit/checkout.service.conf`
 - an LXC container (Incus, LXD, liblxc): `lxc/<name>.conf`, one grant for
