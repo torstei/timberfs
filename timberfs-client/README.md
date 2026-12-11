@@ -2,9 +2,17 @@
 
 Write log entries to [timberfs](https://github.com/torstei/timberfs) from a
 Rust program, through the socket intake or a pipe. The program needs no
-store path, no privileges and no configuration of its own: at the socket
-intake the connecting systemd unit (or LXC container) decides which store it
-writes, by the grant file `/etc/timberfs/socket.d/unit/<unit>.conf`.
+store path, no privileges and no configuration of its own: the socket intake
+identifies who connected and writes the store that peer's grant names. A
+grant is a file in `/etc/timberfs/socket.d/`, in the directory for the kind
+of peer:
+
+- a systemd unit: `unit/<unit>.conf`, as `unit/checkout.service.conf`
+- an LXC container (Incus, LXD, liblxc): `lxc/<name>.conf`, one grant for
+  everything running inside it
+
+No file, no access. The keys are in the
+[deployment guide](https://github.com/torstei/timberfs/blob/main/docs/deployment.md#every-producer-on-one-socket--timberfs-socketsocket--timberfs-socketservice).
 
 With the `tracing` feature:
 
@@ -27,7 +35,7 @@ started order=42`, with the enclosing spans before the target.
 ## Where lines go
 
 - `Options::new()` is `/run/timberfs/intake.sock`. `.channel("reject")` picks
-  one of the unit's stores, a section of its grant.
+  one of the peer's stores, a section of its grant.
 - `.fifo(path)` writes to a FIFO read by `timberfs append --records` or a
   `timberfs-log@` unit. The FIFO is opened without waiting for a reader and
   retried until there is one.
