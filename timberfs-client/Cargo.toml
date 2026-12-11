@@ -1,0 +1,23 @@
+[package]
+name = "timberfs-client"
+# A placeholder, as in the root manifest.
+version = "0.0.0"
+edition = "2021"
+description = "Write log entries to a timberfs socket intake or pipe, with a tracing layer"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/torstei/timberfs"
+
+[features]
+default = []
+# `TimberfsLayer`, a tracing-subscriber layer over `Client`.
+tracing = ["dep:tracing", "dep:tracing-subscriber"]
+
+[dependencies]
+libc = "0.2"
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
+
+[[example]]
+name = "vm_logger"
+required-features = ["tracing"]

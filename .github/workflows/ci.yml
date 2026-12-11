@@ -141,6 +141,8 @@ jobs:
         run: |
           scripts/stamp-version.sh
           cargo zigbuild --release --target x86_64-unknown-linux-gnu.${{ matrix.glibc }}
+          cargo zigbuild --release --target x86_64-unknown-linux-gnu.${{ matrix.glibc }} \
+            -p timberfs-client --features tracing --example vm_logger
           cargo deb --variant ${{ matrix.variant }} --no-build --target x86_64-unknown-linux-gnu
       - name: Run the VM package test suite
         env:

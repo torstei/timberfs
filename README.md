@@ -818,6 +818,10 @@ A Rust program that writes stores itself, many of them from one process, can
 link [`timberfs-core`](timberfs-core/README.md) instead of running one
 `timberfs append` per store.
 
+A Rust program that only logs, from a systemd unit or an LXC container, links
+[`timberfs-client`](timberfs-client/README.md): a `tracing` layer that writes
+through the socket intake, or any pipe that speaks `timberfs-records(5)`.
+
 ### Ubuntu 18.04
 
 One release below that floor gets its own package, `timberfs-bionic`, from

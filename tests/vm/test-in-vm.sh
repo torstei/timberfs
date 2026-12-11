@@ -5719,6 +5719,85 @@ run_test "socket-intake: a template grant gives each instance its store" socket_
 run_test "socket-intake: restarts keep the connection, nothing lost" socket_intake_a_restart_keeps_the_connection
 run_test "socket-intake: channels split one unit across stores" socket_intake_channels_split_one_unit_across_stores
 
+# timberfs-client, the Rust crate: tests/vm/run-vm-test.sh delivers the
+# `vm_logger` example at /opt/vm-logger, a program logging through its tracing
+# layer. It runs as its own unit for the socket intake, as the grant decides
+# by unit, and by hand for the FIFO.
+client_logger_runs_here() {
+    install -m 755 /opt/vm-logger /usr/local/bin/vm-logger || return 1
+    # No arguments: its usage, exit 2. A binary this libc cannot load fails
+    # differently, so this is the check the others rest on.
+    /usr/local/bin/vm-logger 2>/dev/null
+    [ $? = 2 ]
+}
+
+# ARGS: STORE — wait for the client's two lines.
+client_wait_for_lines() {
+    local i
+    for i in $(seq 1 40); do
+        [ "$(timberfs query "$1" 2>/dev/null | grep -c -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +(INFO|WARN) checkout\{shop="web"\}:vm_logger: ')" = 2 ] && return 0
+        sleep 0.5
+    done
+    echo "--- $1 holds:"
+    timberfs query "$1" 2>&1
+    echo "--- the intake said:"
+    journalctl -u timberfs-socket.service --no-pager -n 40
+    return 1
+}
+
+client_writes_through_the_socket_intake() {
+    : > "$SOCK_GRANTS/vmclient-a.service.conf"
+    systemd-run --quiet --wait --collect --unit=vmclient-a \
+        /usr/local/bin/vm-logger socket || return 1
+    local store=/var/log/timberfs/vmclient-a/vmclient-a.log
+    client_wait_for_lines "$store" || return 1
+    timberfs query "$store" | grep -q -E '^[^ ]+ +INFO checkout\{shop="web"\}:vm_logger: order placed order=42 customer="ann"$' || {
+        timberfs query "$store"
+        return 1
+    }
+    # Written when it happened: the entry's own stamp is the time the unit logged.
+    [ "$(timberfs query "$store" --from "$(date -u -d '5 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" | wc -l)" = 2 ]
+}
+
+client_picks_a_channel() {
+    printf '[audit]\n' > "$SOCK_GRANTS/vmclient-ch.service.conf"
+    systemd-run --quiet --wait --collect --unit=vmclient-ch \
+        /usr/local/bin/vm-logger socket audit || return 1
+    client_wait_for_lines /var/log/timberfs/vmclient-ch-audit/vmclient-ch-audit.log
+}
+
+client_writes_through_a_fifo() {
+    local store=/var/log/timberfs/vmclient-fifo/vmclient-fifo.log
+    mkdir -p "$(dirname "$store")"
+    mkfifo /tmp/vmclient.fifo
+    timberfs append --records --into "$store" --flush-age 1 < /tmp/vmclient.fifo &
+    local pid=$!
+    /usr/local/bin/vm-logger fifo /tmp/vmclient.fifo || { kill "$pid" 2>/dev/null; return 1; }
+    # Its stream ended with stream-end, so the appender ends cleanly.
+    wait "$pid" || return 1
+    rm -f /tmp/vmclient.fifo
+    client_wait_for_lines "$store"
+}
+
+client_reports_a_missing_grant() {
+    # No grant for this unit: the intake closes its connection, and the
+    # client says so where the unit's stderr goes, at warning priority.
+    systemd-run --quiet --wait --collect --unit=vmclient-none \
+        /usr/local/bin/vm-logger socket || return 1
+    journalctl -u vmclient-none -p warning --no-pager \
+        | grep -q 'timberfs-client: /run/timberfs/intake.sock closed the connection' || {
+        journalctl -u vmclient-none --no-pager
+        return 1
+    }
+    [ ! -e /var/log/timberfs/vmclient-none ]
+}
+
+run_test "client: the logger example runs on this image" client_logger_runs_here
+run_test "client: a tracing layer writes its unit's store through the socket intake" client_writes_through_the_socket_intake
+run_test "client: a channel picks the unit's other store" client_picks_a_channel
+run_test "client: a unit with no grant is told so in its journal" client_reports_a_missing_grant
+run_test "client: a FIFO target feeds timberfs append --records" client_writes_through_a_fifo
+
 run_test "upgrade: appender self-exits, systemd restarts it on the new binary" binary_upgrade_restarts_appender
 run_test "upgrade: mount self-exits, remounts on the new binary" binary_upgrade_restarts_mount
 run_test "apt-get purge removes package" purge_package
