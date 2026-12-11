@@ -36,6 +36,15 @@ if [ -z "${1:-}" ]; then
     fi
 fi
 
+# The producer the client tests run (timberfs-client's `vm_logger` example),
+# built beside the .deb: the same target directory, so the same glibc floor.
+#   cargo build --release -p timberfs-client --features tracing --example vm_logger
+LOGGER=${TIMBERFS_VM_LOGGER:-$(dirname "$DEB")/../release/examples/vm_logger}
+if [ ! -f "$LOGGER" ]; then
+    echo "no vm_logger at $LOGGER — build it (see above), or set TIMBERFS_VM_LOGGER" >&2
+    exit 2
+fi
+
 CACHE=${TIMBERFS_VM_CACHE:-$HOME/.cache/timberfs-vm-tests}
 # Base image: Debian trixie by default. TIMBERFS_VM_IMAGE selects a named
 # preset; TIMBERFS_VM_IMG_URL overrides the URL outright. Focal (Ubuntu 20.04:
@@ -83,6 +92,10 @@ write_files:
     encoding: b64
     content: $(base64 -w0 "$DEB")
     permissions: '0644'
+  - path: /opt/vm-logger
+    encoding: b64
+    content: $(base64 -w0 "$LOGGER")
+    permissions: '0755'
   - path: /opt/test-in-vm.sh
     encoding: b64
     content: $(base64 -w0 tests/vm/test-in-vm.sh)

@@ -61,7 +61,7 @@ for v in "$ver" "$sh_ver"; do
     }
 done
 
-sed -i "0,/^version = \".*\"$/s//version = \"$ver\"/" Cargo.toml timberfs-core/Cargo.toml
+sed -i "0,/^version = \".*\"$/s//version = \"$ver\"/" Cargo.toml timberfs-core/Cargo.toml timberfs-client/Cargo.toml
 # timberfs takes exactly the core it was built with.
 sed -i "/^timberfs-core = /s/version = \"=[^\"]*\"/version = \"=$ver\"/" Cargo.toml
 # timberfs-bionic provides timberfs at its own version; cargo-deb leaves
@@ -73,7 +73,7 @@ sed -i "s/^\(provides = \"timberfs (= \)[^)]*)\"/\1$ver)\"/" Cargo.toml
 # surprise diff. The 252 dependency pins, which are the reason the lock
 # is committed at all, are untouched.
 awk -v v="$ver" '
-    /^name = "timberfs(-core)?"$/ { seen = 1 }
+    /^name = "timberfs(-core|-client)?"$/ { seen = 1 }
     seen && /^version = / { print "version = \"" v "\""; seen = 0; next }
     { print }
 ' Cargo.lock > Cargo.lock.stamped && mv Cargo.lock.stamped Cargo.lock
