@@ -5735,7 +5735,7 @@ client_logger_runs_here() {
 client_wait_for_lines() {
     local i
     for i in $(seq 1 40); do
-        [ "$(timberfs query "$1" 2>/dev/null | grep -c -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +(INFO|WARN) checkout:vm_logger: ')" = 2 ] && return 0
+        [ "$(timberfs query "$1" 2>/dev/null | grep -c -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z +(INFO|WARN) checkout\{shop="web"\}:vm_logger: ')" = 2 ] && return 0
         sleep 0.5
     done
     echo "--- $1 holds:"
@@ -5751,7 +5751,7 @@ client_writes_through_the_socket_intake() {
         /usr/local/bin/vm-logger socket || return 1
     local store=/var/log/timberfs/vmclient-a/vmclient-a.log
     client_wait_for_lines "$store" || return 1
-    timberfs query "$store" | grep -q -E '^[^ ]+ +INFO checkout:vm_logger: order placed order=42 customer="ann"$' || {
+    timberfs query "$store" | grep -q -E '^[^ ]+ +INFO checkout\{shop="web"\}:vm_logger: order placed order=42 customer="ann"$' || {
         timberfs query "$store"
         return 1
     }
@@ -5779,9 +5779,23 @@ client_writes_through_a_fifo() {
     client_wait_for_lines "$store"
 }
 
+client_reports_a_missing_grant() {
+    # No grant for this unit: the intake closes its connection, and the
+    # client says so where the unit's stderr goes, at warning priority.
+    systemd-run --quiet --wait --collect --unit=vmclient-none \
+        /usr/local/bin/vm-logger socket || return 1
+    journalctl -u vmclient-none -p warning --no-pager \
+        | grep -q 'timberfs-client: /run/timberfs/intake.sock closed the connection' || {
+        journalctl -u vmclient-none --no-pager
+        return 1
+    }
+    [ ! -e /var/log/timberfs/vmclient-none ]
+}
+
 run_test "client: the logger example runs on this image" client_logger_runs_here
 run_test "client: a tracing layer writes its unit's store through the socket intake" client_writes_through_the_socket_intake
 run_test "client: a channel picks the unit's other store" client_picks_a_channel
+run_test "client: a unit with no grant is told so in its journal" client_reports_a_missing_grant
 run_test "client: a FIFO target feeds timberfs append --records" client_writes_through_a_fifo
 
 run_test "upgrade: appender self-exits, systemd restarts it on the new binary" binary_upgrade_restarts_appender

@@ -1831,7 +1831,6 @@ dependencies = [
 name = "timberfs-client"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "libc",
  "tracing",
  "tracing-subscriber",

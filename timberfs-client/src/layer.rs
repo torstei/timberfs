@@ -1,14 +1,15 @@
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
-use chrono::{SecondsFormat, Utc};
 use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 use crate::client::{Client, Options};
+use crate::level::{stamp, Level};
 
 /// Writes each event to timberfs as one stamped line:
 ///
@@ -16,7 +17,8 @@ use crate::client::{Client, Options};
 /// 2026-12-11T10:11:12.123Z  INFO checkout::cart: item added item=42 qty=2
 /// ```
 ///
-/// Enclosing spans, outermost first, come before the target as `span:`.
+/// Enclosing spans, outermost first, come before the target, with their
+/// fields: `conn{id=42}:`.
 pub struct TimberfsLayer {
     client: Arc<Client>,
 }
@@ -49,41 +51,76 @@ impl TimberfsLayer {
     }
 }
 
+impl From<&tracing::Level> for Level {
+    fn from(level: &tracing::Level) -> Level {
+        match *level {
+            tracing::Level::ERROR => Level::Error,
+            tracing::Level::WARN => Level::Warn,
+            tracing::Level::INFO => Level::Info,
+            tracing::Level::DEBUG => Level::Debug,
+            tracing::Level::TRACE => Level::Trace,
+        }
+    }
+}
+
+/// A span's fields as they were recorded, written with its name.
+struct SpanFields(String);
+
 impl<S> Layer<S> for TimberfsLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        span.extensions_mut().insert(SpanFields(fields.rest));
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        let mut extensions = span.extensions_mut();
+        if let Some(have) = extensions.get_mut::<SpanFields>() {
+            have.0.push_str(&fields.rest);
+        }
+    }
+
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
-        let mut line = format!(
-            "{} {:>5} ",
-            Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-            meta.level()
-        );
+        let mut text = String::new();
         if let Some(scope) = ctx.event_scope(event) {
             for span in scope.from_root() {
-                line.push_str(span.name());
-                line.push(':');
+                text.push_str(span.name());
+                if let Some(fields) = span.extensions().get::<SpanFields>() {
+                    if !fields.0.is_empty() {
+                        write!(text, "{{{}}}", fields.0.trim_start()).ok();
+                    }
+                }
+                text.push(':');
             }
         }
-        line.push_str(meta.target());
-        line.push(':');
-        let mut fields = Fields {
-            message: String::new(),
-            rest: String::new(),
-        };
+        text.push_str(meta.target());
+        text.push(':');
+        let mut fields = Fields::default();
         event.record(&mut fields);
         if !fields.message.is_empty() {
-            line.push(' ');
-            line.push_str(&fields.message);
+            text.push(' ');
+            text.push_str(&fields.message);
         }
-        line.push_str(&fields.rest);
-        line.push('\n');
-        self.client.log(line.into_bytes());
+        text.push_str(&fields.rest);
+        let level = Level::from(meta.level());
+        self.client.log(level, stamp(level, &text).into_bytes());
     }
 }
 
 /// The message, and the other fields as ` name=value`.
+#[derive(Default)]
 struct Fields {
     message: String,
     rest: String,

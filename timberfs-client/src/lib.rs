@@ -8,12 +8,14 @@
 //! `Client` from `tracing` events.
 
 mod client;
+mod level;
 mod writer;
 
 #[cfg(feature = "tracing")]
 mod layer;
 
 pub use client::{Client, Fallback, Options, Stats, Target, DEFAULT_SOCKET};
+pub use level::{stamp, Level};
 pub use writer::{check_channel, Writer};
 
 #[cfg(feature = "tracing")]

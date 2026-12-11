@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::thread;
 use std::time::Duration;
 
-use timberfs_client::{Client, Fallback, Options};
+use timberfs_client::{Client, Fallback, Level, Options};
 
 #[test]
 fn a_fifo_target_waits_for_its_reader_and_then_writes() {
@@ -16,7 +16,10 @@ fn a_fifo_target_waits_for_its_reader_and_then_writes() {
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
 
     let client = Client::new(Options::new().fifo(&path).fallback(Fallback::Hold));
-    client.log(b"2026-12-11T10:11:12.123Z through a pipe\n".to_vec());
+    client.log(
+        Level::Info,
+        b"2026-12-11T10:11:12.123Z through a pipe\n".to_vec(),
+    );
     thread::sleep(Duration::from_millis(300));
 
     let reader = {

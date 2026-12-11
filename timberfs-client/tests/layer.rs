@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread;
 
-use timberfs_client::{Fallback, Options, TimberfsLayer};
+use timberfs_client::{Fallback, Level, Options, TimberfsLayer};
 use tracing_subscriber::layer::SubscriberExt;
 
 fn scratch(tag: &str) -> PathBuf {
@@ -35,7 +35,8 @@ fn events_arrive_as_stamped_lines_on_the_channel() {
     let (layer, guard) = TimberfsLayer::new(options);
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::with_default(subscriber, || {
-        let span = tracing::info_span!("request");
+        let span = tracing::info_span!("request", id = 7, late = tracing::field::Empty);
+        span.record("late", "x");
         let _in = span.enter();
         tracing::info!(item = 42, who = "ann", "item added");
         tracing::warn!("low stock");
@@ -58,15 +59,16 @@ fn events_arrive_as_stamped_lines_on_the_channel() {
     }
     assert_eq!(lines.len(), 2, "{got:?}");
     let first = lines[0];
-    // 2026-12-11T10:11:12.123Z  INFO request:<target>: item added item=42 who="ann"
+    // 2026-12-11T10:11:12.123Z  INFO request{id=7 late="x"}:<target>: item added item=42 who="ann"
     assert_eq!(first.as_bytes()[4], b'-');
     assert_eq!(first.as_bytes()[23], b'Z');
     assert!(
-        first[24..].starts_with("  INFO request:layer: item added item=42 who=\"ann\"\n"),
+        first[24..]
+            .starts_with("  INFO request{id=7 late=\"x\"}:layer: item added item=42 who=\"ann\"\n"),
         "{first:?}"
     );
     assert!(
-        lines[1][24..].starts_with("  WARN request:layer: low stock\n"),
+        lines[1][24..].starts_with("  WARN request{id=7 late=\"x\"}:layer: low stock\n"),
         "{:?}",
         lines[1]
     );
@@ -79,7 +81,7 @@ fn lines_wait_for_an_intake_that_is_not_listening_yet() {
     let path = dir.join("intake.sock");
     let client =
         timberfs_client::Client::new(Options::new().socket(&path).fallback(Fallback::Hold));
-    client.log(b"2026-12-11T10:11:12.123Z early\n".to_vec());
+    client.log(Level::Info, b"2026-12-11T10:11:12.123Z early\n".to_vec());
     thread::sleep(std::time::Duration::from_millis(100));
     let listener = UnixListener::bind(&path).unwrap();
     let server = thread::spawn(move || {
@@ -99,7 +101,7 @@ fn lines_wait_for_an_intake_that_is_not_listening_yet() {
 fn with_no_timberfs_on_the_machine_lines_go_to_stderr() {
     let dir = scratch("absent");
     let client = timberfs_client::Client::new(Options::new().socket(dir.join("none.sock")));
-    client.log(b"2026-12-11T10:11:12.123Z dev run\n".to_vec());
+    client.log_line(Level::Info, "dev run");
     client.close();
     assert_eq!(client.stats().stderr, 1);
     assert_eq!(client.stats().sent, 0);

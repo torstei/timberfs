@@ -15,7 +15,6 @@ tracing = ["dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 libc = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 

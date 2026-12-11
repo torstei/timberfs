@@ -30,7 +30,7 @@ fn main() {
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::set_global_default(subscriber).expect("one subscriber");
 
-    let span = tracing::info_span!("checkout");
+    let span = tracing::info_span!("checkout", shop = "web");
     let _in = span.enter();
     tracing::info!(order = 42, customer = "ann", "order placed");
     tracing::warn!("low stock");
