@@ -381,6 +381,10 @@ pub fn select_chunks(
                             || groups.iter().any(|grp| g.may_contain_all(*i, grp)))
                 });
             }
+            // With nothing in the window there is nothing a grain could
+            // have skipped — and an indexed store has no grain until its
+            // first chunk seals, so a fresh `create --index` would warn.
+            None if selected.is_empty() => {}
             None => {
                 eprintln!(
                     "timberfs: no .grain index — --has cannot skip anything here \
